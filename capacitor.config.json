@@ -1,0 +1,22 @@
+{
+  "appId": "com.riversyndicate.game",
+  "appName": "River Syndicate",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false,
+    "backgroundColor": "#060D16"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 0,
+      "backgroundColor": "#060D16",
+      "androidSplashResourceName": "splash",
+      "showSpinner": false
+    }
+  }
+}

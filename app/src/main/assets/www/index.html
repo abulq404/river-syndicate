@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#061426" />
+    <title>RIVER SYNDICATE</title>
+    <script>
+      (function () {
+        var el = null;
+        var stageEl = null;
+        var errEl = null;
+        var errList = [];
+        var hasError = false;
+        var reachedStage6 = false;
+        var hideTimer = null;
+
+        function ensureBox() {
+          if (el && el.parentNode) return el;
+          var parent = document.body || document.documentElement;
+          if (!parent) return null;
+
+          el = document.createElement('div');
+          el.id = 'boot-debug';
+          el.setAttribute(
+            'style',
+            'position:fixed;top:8px;left:8px;right:8px;max-width:640px;max-height:70vh;overflow:auto;' +
+              'z-index:999999;padding:8px 12px;border-radius:8px;' +
+              'background:rgba(10,25,47,0.96);border:2px solid #38bdf8;' +
+              'color:#f8fafc;font-family:monospace;font-size:12px;line-height:1.45;' +
+              'pointer-events:auto;box-shadow:0 6px 24px rgba(0,0,0,0.75);'
+          );
+
+          stageEl = document.createElement('div');
+          stageEl.id = 'boot-debug-stage';
+          stageEl.setAttribute('style', 'font-weight:700;color:#fde047;letter-spacing:0.04em;');
+          el.appendChild(stageEl);
+
+          errEl = document.createElement('pre');
+          errEl.id = 'boot-debug-errors';
+          errEl.setAttribute(
+            'style',
+            'display:none;margin:6px 0 0 0;padding:8px;border-radius:6px;' +
+              'background:#7f1d1d;border:1px solid #f87171;color:#fff;' +
+              'white-space:pre-wrap;word-break:break-word;font-size:11px;'
+          );
+          el.appendChild(errEl);
+
+          parent.appendChild(el);
+          return el;
+        }
+
+        function setStage(text) {
+          var box = ensureBox();
+          if (stageEl) {
+            stageEl.textContent = text;
+          }
+          try {
+            console.log('[BOOT] ' + text);
+          } catch (e) {}
+          if (box && !hasError) {
+            box.style.display = 'block';
+          }
+          if (text.indexOf('STAGE 6:') === 0) {
+            reachedStage6 = true;
+            tryAutoHide();
+          }
+        }
+
+        function recordError(title, details) {
+          hasError = true;
+          ensureBox();
+          var entry = '[' + title + '] ' + details;
+          if (errList.indexOf(entry) === -1 && errList.length < 10) {
+            errList.push(entry);
+          }
+          if (el) {
+            el.style.display = 'block';
+            el.style.background = 'rgba(69,10,10,0.97)';
+            el.style.borderColor = '#f87171';
+          }
+          if (errEl) {
+            errEl.style.display = 'block';
+            errEl.textContent = errList.join('\n\n---\n\n');
+          }
+          try {
+            console.error('[BOOT_ERR] ' + entry);
+          } catch (e) {}
+        }
+
+        function isMenuVisiblyPainted() {
+          var menu = document.getElementById('main-menu');
+          if (!menu) return false;
+          if (menu.className && menu.className.indexOf('hidden') !== -1) return false;
+          var style = window.getComputedStyle ? window.getComputedStyle(menu) : null;
+          if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+            return false;
+          }
+          return true;
+        }
+
+        function tryAutoHide() {
+          if (hasError || !reachedStage6) return;
+          if (isMenuVisiblyPainted()) {
+            if (el) el.style.display = 'none';
+            if (hideTimer) {
+              clearInterval(hideTimer);
+              hideTimer = null;
+            }
+            return;
+          }
+          if (!hideTimer) {
+            hideTimer = setInterval(function () {
+              if (hasError) {
+                clearInterval(hideTimer);
+                hideTimer = null;
+                return;
+              }
+              if (isMenuVisiblyPainted()) {
+                if (el) el.style.display = 'none';
+                clearInterval(hideTimer);
+                hideTimer = null;
+              }
+            }, 250);
+          }
+        }
+
+        window.__bootDebug = {
+          stage: setStage,
+          error: recordError,
+          checkHide: tryAutoHide
+        };
+        window.__showRuntimeError = recordError;
+
+        // Global JS runtime error handler (plain ES5)
+        window.onerror = function (message, source, lineno, colno, error) {
+          var loc = (source || 'unknown') + ':' + (lineno || 0) + ':' + (colno || 0);
+          var stack = error && error.stack ? '\n' + error.stack : '';
+          recordError('JS ERROR', String(message) + '\nFile: ' + loc + stack);
+          return false;
+        };
+
+        // Capturing listener catches failed <script>, <link>, and <img> asset loads
+        window.addEventListener(
+          'error',
+          function (ev) {
+            var t = ev && ev.target;
+            if (t && t !== window && (t.src || t.href)) {
+              var tag = t.tagName || 'RESOURCE';
+              var url = t.src || t.href;
+              // Ignore optional external .glb 404 probes
+              if (String(url).indexOf('.glb') !== -1) return;
+              recordError('ASSET LOAD ERROR', tag + ' failed to load:\n' + url);
+            }
+          },
+          true
+        );
+
+        // Unhandled promise rejection handler (catches dynamic import() failures!)
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason;
+          var msg = reason && reason.message ? reason.message : String(reason);
+          var stack = reason && reason.stack ? '\n' + reason.stack : '';
+          recordError('PROMISE REJECTION', msg + stack);
+        });
+
+        // STAGE 1 immediately on <head> parse
+        setStage('STAGE 1: HTML LOADED');
+
+        document.addEventListener('DOMContentLoaded', function () {
+          // Move badge inside <body> once ready so stacking context is clean
+          if (document.body && el && el.parentNode !== document.body) {
+            document.body.appendChild(el);
+          }
+          setStage('STAGE 2: BODY READY');
+          var canvas = document.getElementById('game-canvas');
+          if (canvas) {
+            canvas.addEventListener(
+              'webglcontextlost',
+              function (ev) {
+                ev.preventDefault();
+                recordError('WEBGL CONTEXT LOST', 'GPU context lost on this device/emulator.');
+              },
+              false
+            );
+          }
+        });
+      })();
+    </script>
+    <script type="module" crossorigin src="./assets/index-DkzOl0Hr.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DbzJviOj.css">
+  </head>
+  <body style="margin:0;background:linear-gradient(160deg,#081c30 0%,#0f3554 45%,#091829 100%);color:#f8fafc;">
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+      <div id="ui-root"></div>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "name": "river-syndicate",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RIVER SYNDICATE — True 3D Open-World Mobile Action Game set in Borhanuddin Upazila, Bhola. Developed by AHAMMED ULLAH NASIM.",
+  "author": "AHAMMED ULLAH NASIM",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "sync:android": "npm run build && rm -rf app/src/main/assets/www && mkdir -p app/src/main/assets/www && cp -r dist/* app/src/main/assets/www/"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.172.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7"
+  }
+}

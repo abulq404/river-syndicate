@@ -1,0 +1,6 @@
+{
+  "name": "River Syndicate",
+  "description": "True 3D open-world mobile action game set in Borhanuddin Upazila, Bhola. Developed by AHAMMED ULLAH NASIM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
