@@ -1049,7 +1049,7 @@ export const BORHANUDDIN_MAP: MapConfig = {
     { type: 'cng', x: -45, z: -38, yaw: 0, isParked: true },
     { type: 'bike', x: -51, z: -10, yaw: Math.PI * 0.5, color: '#f97316', isParked: true },
     // Police Patrols outside Borhanuddin Thana
-    { type: 'police', x: -45, z: -104, yaw: 0, isPolice: true, isParked: true },
+    { type: 'police', x: -49.5, z: -104, yaw: 0, isPolice: true, isParked: true },
     { type: 'police', x: -45, z: -135, yaw: 0, isPolice: true },
     // Traffic on Highway R890
     { type: 'bus', x: -36, z: -175, yaw: 0 },

@@ -24,6 +24,12 @@ export interface ArticulatedCharacter {
     hasWeapon: boolean,
     weaponId?: WeaponId
   ) => void;
+  triggerRagdoll: (vx: number, vy: number, vz: number, spin?: number, faceDownBias?: number) => void;
+  impulseRagdoll: (dvx: number, dvy: number, dvz: number, dSpin?: number) => void;
+  updateRagdoll: (dt: number, groundY: number) => { x: number; z: number; settled: boolean; age: number };
+  resetRagdoll: () => void;
+  setCorpseOpacity: (alpha: number) => void;
+  isRagdollActive: () => boolean;
 }
 
 type CivilianOutfitStyle = 'shirt' | 'polo' | 'panjabi' | 'lungi';
@@ -1569,8 +1575,349 @@ export function createCharacter(role: CharacterRole, variantIndex = 0): Articula
   let hasLastPos = false;
   let measuredSpeed = 0;
 
+  // Elastic multi-jointed spring-damper ragdoll state
+  interface SpringJoint {
+    val: number;
+    vel: number;
+    rest: number;
+    stiff: number;
+    damp: number;
+    min: number;
+    max: number;
+  }
+  const makeJoint = (rest: number, stiff: number, damp: number, min: number, max: number): SpringJoint => ({
+    val: 0,
+    vel: 0,
+    rest,
+    stiff,
+    damp,
+    min,
+    max
+  });
+
+  const stepJoint = (j: SpringJoint, dt: number, gravityKick = 0) => {
+    const acc = (j.rest - j.val) * j.stiff - j.vel * j.damp + gravityKick;
+    j.vel += acc * dt;
+    j.val += j.vel * dt;
+    if (j.val < j.min) {
+      j.val = j.min;
+      j.vel = -j.vel * 0.36;
+    } else if (j.val > j.max) {
+      j.val = j.max;
+      j.vel = -j.vel * 0.36;
+    }
+  };
+
+  let ragdollActive = false;
+  let ragdollAge = 0;
+  let ragdollSettled = false;
+  let ragdollFaceDown = false;
+  let ragVx = 0;
+  let ragVy = 0;
+  let ragVz = 0;
+  let ragSpin = 0;
+  let ragPitchVel = 0;
+  let ragRollVel = 0;
+  let ragPelvisY = 0.88;
+  let ragTargetPitch = -Math.PI * 0.5;
+  let ragTargetRoll = 0;
+
+  const rJoints = {
+    upperX: makeJoint(0, 26, 6.2, -0.75, 0.75),
+    upperZ: makeJoint(0, 22, 6.0, -0.55, 0.55),
+    headX: makeJoint(0.08, 30, 5.8, -0.8, 0.8),
+    headY: makeJoint(0.32, 18, 4.8, -0.95, 0.95),
+    lShX: makeJoint(-0.22, 24, 5.2, -2.55, 1.35),
+    lShZ: makeJoint(-0.56, 20, 4.9, -1.75, 0.25),
+    lElX: makeJoint(-0.38, 28, 5.4, -2.15, -0.05),
+    rShX: makeJoint(-0.14, 24, 5.2, -2.55, 1.35),
+    rShZ: makeJoint(0.58, 20, 4.9, -0.25, 1.75),
+    rElX: makeJoint(-0.32, 28, 5.4, -2.15, -0.05),
+    lHipX: makeJoint(-0.08, 22, 5.4, -1.9, 0.95),
+    lHipZ: makeJoint(-0.22, 18, 5.2, -0.75, 0.2),
+    lKneeX: makeJoint(0.24, 24, 5.5, 0.02, 1.95),
+    rHipX: makeJoint(0.05, 22, 5.4, -1.9, 0.95),
+    rHipZ: makeJoint(0.26, 18, 5.2, -0.2, 0.75),
+    rKneeX: makeJoint(0.18, 24, 5.5, 0.02, 1.95)
+  };
+
+  let fadedMaterials: THREE.Material[] | null = null;
+  let currentOpacity = 1;
+
+  const ensureFadeMaterials = () => {
+    if (fadedMaterials) return fadedMaterials;
+    const set = new Set<THREE.Material>();
+    body.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        if (Array.isArray(mesh.material)) {
+          mesh.material = mesh.material.map((m) => m.clone());
+          mesh.material.forEach((m) => set.add(m));
+        } else if (mesh.material) {
+          // Clone only non-per-character shared materials (e.g. metal/polymer/belt) safely once
+          mesh.material = mesh.material.clone();
+          set.add(mesh.material);
+        }
+      }
+    });
+    fadedMaterials = Array.from(set);
+    return fadedMaterials;
+  };
+
   const damp = (cur: number, target: number, rate: number, dt: number) =>
     THREE.MathUtils.lerp(cur, target, Math.min(1, dt * rate));
+
+  const applyRagdollPose = () => {
+    body.position.y = ragPelvisY;
+    upperBody.rotation.set(rJoints.upperX.val, 0, rJoints.upperZ.val);
+    head.rotation.set(rJoints.headX.val, rJoints.headY.val, 0);
+    leftArmRig.shoulderPivot.rotation.set(rJoints.lShX.val, 0, rJoints.lShZ.val);
+    leftArmRig.elbowPivot.rotation.x = rJoints.lElX.val;
+    rightArmRig.shoulderPivot.rotation.set(rJoints.rShX.val, 0, rJoints.rShZ.val);
+    rightArmRig.elbowPivot.rotation.x = rJoints.rElX.val;
+    leftLegRig.hipPivot.rotation.set(rJoints.lHipX.val, 0, rJoints.lHipZ.val);
+    leftLegRig.kneePivot.rotation.x = rJoints.lKneeX.val;
+    rightLegRig.hipPivot.rotation.set(rJoints.rHipX.val, 0, rJoints.rHipZ.val);
+    rightLegRig.kneePivot.rotation.x = rJoints.rKneeX.val;
+  };
+
+  const triggerRagdollFn = (vx: number, vy: number, vz: number, spin = 0, faceDownBias = 0) => {
+    ragdollActive = true;
+    ragdollAge = 0;
+    ragdollSettled = false;
+    ragVx = vx;
+    ragVy = Math.max(2.6, Math.min(11.5, vy));
+    ragVz = vz;
+    ragSpin = spin || (Math.random() - 0.5) * 6.5;
+
+    const spd = Math.hypot(vx, vz);
+    ragdollFaceDown = faceDownBias > 0 ? true : faceDownBias < 0 ? false : Math.random() < 0.3;
+    ragTargetPitch = ragdollFaceDown ? Math.PI * 0.5 : -Math.PI * 0.5;
+    ragTargetRoll = (Math.random() - 0.5) * 0.24;
+    ragPelvisY = Math.max(0.68, body.position.y);
+
+    // Expressive tumble pitch & roll kick matching reference airborne tucked flop
+    ragPitchVel = (ragdollFaceDown ? 7.2 : -8.4) + Math.min(5.0, spd * 0.25) * (ragdollFaceDown ? 1 : -1);
+    ragRollVel = (Math.random() - 0.5) * 6.8;
+
+    // Seed natural varied resting pose on grass (never stiff upright or symmetrical!)
+    const sign = Math.random() < 0.5 ? 1 : -1;
+    rJoints.headY.rest = sign * (0.28 + Math.random() * 0.42);
+    rJoints.headX.rest = ragdollFaceDown ? -0.14 : 0.12;
+    rJoints.lShX.rest = ragdollFaceDown ? -1.45 : -0.18 - Math.random() * 0.45;
+    rJoints.lShZ.rest = -0.58 - Math.random() * 0.46;
+    rJoints.lElX.rest = -0.35 - Math.random() * 0.65;
+    rJoints.rShX.rest = ragdollFaceDown ? -0.35 : -0.12 - Math.random() * 0.6;
+    rJoints.rShZ.rest = 0.52 + Math.random() * 0.48;
+    rJoints.rElX.rest = -0.28 - Math.random() * 0.58;
+    rJoints.lHipX.rest = ragdollFaceDown ? 0.08 : -0.16 + Math.random() * 0.22;
+    rJoints.lHipZ.rest = -0.16 - Math.random() * 0.22;
+    rJoints.lKneeX.rest = 0.12 + Math.random() * 0.44;
+    rJoints.rHipX.rest = ragdollFaceDown ? 0.05 : -0.04 - Math.random() * 0.18;
+    rJoints.rHipZ.rest = 0.18 + Math.random() * 0.22;
+    rJoints.rKneeX.rest = 0.08 + Math.random() * 0.34;
+
+    // Seed lively initial joint fling velocities so arms & legs flop flexibly
+    rJoints.upperX.val = ragdollFaceDown ? 0.35 : -0.32;
+    rJoints.upperX.vel = (ragdollFaceDown ? 4.5 : -5.0);
+    rJoints.upperZ.vel = (Math.random() - 0.5) * 6.5;
+    rJoints.headX.vel = (Math.random() - 0.5) * 9.0;
+    rJoints.headY.vel = (Math.random() - 0.5) * 8.0;
+    rJoints.lShX.val = -1.25;
+    rJoints.lShX.vel = -8.5 - Math.random() * 4.5;
+    rJoints.lShZ.vel = -5.5 - Math.random() * 3.0;
+    rJoints.lElX.val = -0.95;
+    rJoints.lElX.vel = -7.0;
+    rJoints.rShX.val = -1.1;
+    rJoints.rShX.vel = -9.2 - Math.random() * 4.0;
+    rJoints.rShZ.vel = 5.5 + Math.random() * 3.0;
+    rJoints.rElX.val = -0.85;
+    rJoints.rElX.vel = -6.5;
+    rJoints.lHipX.val = -0.88;
+    rJoints.lHipX.vel = -7.2;
+    rJoints.lKneeX.val = 1.05;
+    rJoints.lKneeX.vel = 6.8;
+    rJoints.rHipX.val = -0.58;
+    rJoints.rHipX.vel = -6.5;
+    rJoints.rKneeX.val = 0.85;
+    rJoints.rKneeX.vel = 5.8;
+
+    gunMesh.visible = false;
+    muzzleFlash.visible = false;
+    if (enemyMarker) enemyMarker.visible = false;
+  };
+
+  const impulseRagdollFn = (dvx: number, dvy: number, dvz: number, dSpin = 0) => {
+    if (!ragdollActive) {
+      triggerRagdollFn(dvx, Math.max(3.2, dvy), dvz, dSpin);
+      return;
+    }
+    ragdollSettled = false;
+    ragVx = Math.max(-22, Math.min(22, ragVx + dvx));
+    ragVz = Math.max(-22, Math.min(22, ragVz + dvz));
+    ragVy = Math.max(ragVy, Math.min(10.5, Math.max(2.0, dvy)));
+    ragSpin += dSpin || (Math.random() - 0.5) * 4.8;
+    ragPitchVel += (Math.random() - 0.5) * 7.5;
+    ragRollVel += (Math.random() - 0.5) * 6.0;
+
+    // Rubbery elastic jiggle across limbs on bump/bullet hit
+    rJoints.upperX.vel += (Math.random() - 0.5) * 7.5;
+    rJoints.upperZ.vel += (Math.random() - 0.5) * 6.5;
+    rJoints.headX.vel += (Math.random() - 0.5) * 9.0;
+    rJoints.lShX.vel += -6.0 - Math.random() * 5.0;
+    rJoints.rShX.vel += -6.0 - Math.random() * 5.0;
+    rJoints.lElX.vel += -4.5 + Math.random() * 9.0;
+    rJoints.rElX.vel += -4.5 + Math.random() * 9.0;
+    rJoints.lHipX.vel += -5.5 - Math.random() * 4.5;
+    rJoints.rHipX.vel += -5.5 - Math.random() * 4.5;
+    rJoints.lKneeX.vel += 5.5 + Math.random() * 4.0;
+    rJoints.rKneeX.vel += 5.0 + Math.random() * 4.0;
+  };
+
+  const updateRagdollFn = (dt: number, groundY: number) => {
+    const safeDt = Math.min(0.05, Math.max(0.001, dt));
+    ragdollAge += safeDt;
+
+    // Horizontal motion + grass/asphalt friction
+    const groundRestY = 0.17;
+    const isAirborne = root.position.y > groundY + 0.02 || ragPelvisY > groundRestY + 0.06 || ragVy > 0.12;
+    const hDrag = isAirborne ? 1.15 : 5.4;
+    const dampFactor = Math.max(0, 1 - safeDt * hDrag);
+    root.position.x += ragVx * safeDt;
+    root.position.z += ragVz * safeDt;
+    ragVx *= dampFactor;
+    ragVz *= dampFactor;
+
+    // Gravity + lively ground restitution (~0.45)
+    ragVy -= 21.5 * safeDt;
+    root.position.y += ragVy * safeDt;
+    if (root.position.y < groundY) {
+      root.position.y = groundY;
+      const impact = -ragVy;
+      if (impact > 1.35) {
+        ragVy = impact * 0.44;
+        // Inject flexible rebound kick into limbs/torso/head on every bounce!
+        const k = Math.min(1.4, impact / 6.2);
+        rJoints.lShX.vel += (ragdollFaceDown ? 4.2 : -6.8) * k;
+        rJoints.rShX.vel += (ragdollFaceDown ? 3.8 : -7.4) * k;
+        rJoints.lElX.vel += -4.5 * k;
+        rJoints.rElX.vel += -4.2 * k;
+        rJoints.lHipX.vel += (ragdollFaceDown ? 3.5 : -6.4) * k;
+        rJoints.rHipX.vel += (ragdollFaceDown ? 3.0 : -5.6) * k;
+        rJoints.lKneeX.vel += 6.2 * k;
+        rJoints.rKneeX.vel += 5.4 * k;
+        rJoints.upperX.vel += (ragdollFaceDown ? 3.8 : -4.8) * k;
+        rJoints.headX.vel += (Math.random() - 0.5) * 7.5 * k;
+        ragPitchVel += (ragTargetPitch - body.rotation.x) * 3.8 * k;
+        ragRollVel += (Math.random() - 0.5) * 4.5 * k;
+      } else {
+        ragVy = 0;
+      }
+    }
+
+    // Smooth torso settle flat onto ground plane
+    const settleRate = isAirborne ? 4.0 : 18.0;
+    const pitchAcc = (ragTargetPitch - body.rotation.x) * settleRate - ragPitchVel * (isAirborne ? 2.8 : 5.8);
+    ragPitchVel += pitchAcc * safeDt;
+    body.rotation.x += ragPitchVel * safeDt;
+    if (body.rotation.x < -Math.PI * 0.62) {
+      body.rotation.x = -Math.PI * 0.62;
+      ragPitchVel = -ragPitchVel * 0.42;
+    } else if (body.rotation.x > Math.PI * 0.62) {
+      body.rotation.x = Math.PI * 0.62;
+      ragPitchVel = -ragPitchVel * 0.42;
+    }
+
+    const rollAcc = (ragTargetRoll - body.rotation.z) * settleRate - ragRollVel * (isAirborne ? 3.0 : 6.0);
+    ragRollVel += rollAcc * safeDt;
+    body.rotation.z += ragRollVel * safeDt;
+
+    root.rotation.y += ragSpin * safeDt;
+    ragSpin *= Math.max(0, 1 - safeDt * (isAirborne ? 1.4 : 6.5));
+
+    // Pelvis drops smoothly right onto the grass as body flattens
+    const flatRatio = Math.min(1, Math.abs(body.rotation.x) / (Math.PI * 0.5));
+    const desiredPelvisY = THREE.MathUtils.lerp(0.84, groundRestY, flatRatio);
+    ragPelvisY = damp(ragPelvisY, desiredPelvisY, isAirborne ? 6.5 : 14.0, safeDt);
+
+    // Step all flexible limb springs
+    const airSwing = isAirborne ? Math.sin(ragdollAge * 16) * 2.2 : 0;
+    stepJoint(rJoints.upperX, safeDt, airSwing * 0.3);
+    stepJoint(rJoints.upperZ, safeDt, -airSwing * 0.25);
+    stepJoint(rJoints.headX, safeDt);
+    stepJoint(rJoints.headY, safeDt);
+    stepJoint(rJoints.lShX, safeDt, -airSwing);
+    stepJoint(rJoints.lShZ, safeDt);
+    stepJoint(rJoints.lElX, safeDt);
+    stepJoint(rJoints.rShX, safeDt, airSwing);
+    stepJoint(rJoints.rShZ, safeDt);
+    stepJoint(rJoints.rElX, safeDt);
+    stepJoint(rJoints.lHipX, safeDt, airSwing * 0.7);
+    stepJoint(rJoints.lHipZ, safeDt);
+    stepJoint(rJoints.lKneeX, safeDt, Math.abs(airSwing) * 0.8);
+    stepJoint(rJoints.rHipX, safeDt, -airSwing * 0.7);
+    stepJoint(rJoints.rHipZ, safeDt);
+    stepJoint(rJoints.rKneeX, safeDt, Math.abs(airSwing) * 0.6);
+
+    applyRagdollPose();
+
+    // Scale/stretch blob shadow subtly to match lying body silhouette
+    blobShadow.scale.set(1.3, 1.0 + flatRatio * 1.15, 1.0);
+    blobShadow.position.y = Math.max(0.03, groundY - root.position.y + 0.04);
+
+    if (
+      !isAirborne &&
+      ragdollAge > 1.25 &&
+      Math.hypot(ragVx, ragVz) < 0.14 &&
+      Math.abs(ragPitchVel) < 0.18 &&
+      Math.abs(ragSpin) < 0.18
+    ) {
+      ragdollSettled = true;
+    }
+
+    return {
+      x: root.position.x,
+      z: root.position.z,
+      settled: ragdollSettled,
+      age: ragdollAge
+    };
+  };
+
+  const resetRagdollFn = () => {
+    ragdollActive = false;
+    ragdollAge = 0;
+    ragdollSettled = false;
+    ragVx = 0;
+    ragVy = 0;
+    ragVz = 0;
+    ragSpin = 0;
+    ragPitchVel = 0;
+    ragRollVel = 0;
+    ragPelvisY = 0.9;
+    body.position.y = 0.9;
+    body.rotation.set(0, 0, 0);
+    upperBody.rotation.set(0, 0, 0);
+    head.rotation.set(0, 0, 0);
+    blobShadow.scale.set(1, 1, 1);
+    blobShadow.position.y = 0.04;
+    if (currentOpacity < 1) {
+      setCorpseOpacityFn(1);
+    }
+  };
+
+  const setCorpseOpacityFn = (alpha: number) => {
+    const clamped = Math.max(0, Math.min(1, alpha));
+    if (Math.abs(clamped - currentOpacity) < 0.005) return;
+    currentOpacity = clamped;
+    const mats = ensureFadeMaterials();
+    for (const m of mats) {
+      m.transparent = clamped < 0.99;
+      m.opacity = clamped;
+      m.depthWrite = clamped > 0.35;
+    }
+    const shMat = blobShadow.material as THREE.MeshBasicMaterial;
+    shMat.opacity = 0.34 * clamped;
+  };
 
   return {
     root,
@@ -1584,6 +1931,12 @@ export function createCharacter(role: CharacterRole, variantIndex = 0): Articula
     muzzleFlash,
     blobShadow,
     enemyMarker,
+    triggerRagdoll: triggerRagdollFn,
+    impulseRagdoll: impulseRagdollFn,
+    updateRagdoll: updateRagdollFn,
+    resetRagdoll: resetRagdollFn,
+    setCorpseOpacity: setCorpseOpacityFn,
+    isRagdollActive: () => ragdollActive,
     updateAnim(dt, elapsed, state, recoil, hasWeapon, weaponId) {
       if (enemyMarker && enemyMarker.visible) {
         enemyMarker.position.y = 2.65 + Math.sin(elapsed * 5.2) * 0.16;
@@ -1592,6 +1945,11 @@ export function createCharacter(role: CharacterRole, variantIndex = 0): Articula
 
       if (externalRig) {
         externalRig.mixer.update(dt);
+        return;
+      }
+
+      // When elastic ragdoll is driving this character, skip canned pose blending
+      if (ragdollActive) {
         return;
       }
 
@@ -1627,23 +1985,26 @@ export function createCharacter(role: CharacterRole, variantIndex = 0): Articula
       const instantSpeed = dt > 0.0005 && distMoved < 4.5 ? distMoved / dt : measuredSpeed;
       measuredSpeed = damp(measuredSpeed, instantSpeed, 12, dt);
 
-      // Dead / knockdown tumble collapse
+      // Non-fatal knockdown tumble wobble (elastic limbs, never stiff statue!)
       if (state === 'die') {
-        body.rotation.x = damp(body.rotation.x, -Math.PI * 0.48, 8.5, dt);
-        body.position.y = damp(body.position.y, 0.24, 8.5, dt);
-        upperBody.rotation.set(
-          damp(upperBody.rotation.x, 0, 8, dt),
-          damp(upperBody.rotation.y, 0, 8, dt),
-          damp(upperBody.rotation.z, 0, 8, dt)
-        );
-        leftArmRig.elbowPivot.rotation.x = damp(leftArmRig.elbowPivot.rotation.x, -0.3, 8, dt);
-        rightArmRig.elbowPivot.rotation.x = damp(rightArmRig.elbowPivot.rotation.x, -0.3, 8, dt);
-        leftLegRig.kneePivot.rotation.x = damp(leftLegRig.kneePivot.rotation.x, 0.25, 8, dt);
-        rightLegRig.kneePivot.rotation.x = damp(rightLegRig.kneePivot.rotation.x, 0.15, 8, dt);
+        const wob = Math.sin(elapsed * 18.0) * 0.28;
+        body.rotation.x = damp(body.rotation.x, -Math.PI * 0.44 + wob * 0.2, 7.5, dt);
+        body.rotation.z = damp(body.rotation.z, wob * 0.35, 7.5, dt);
+        body.position.y = damp(body.position.y, 0.24, 8.0, dt);
+        upperBody.rotation.set(damp(upperBody.rotation.x, wob * 0.4, 9, dt), 0, damp(upperBody.rotation.z, -wob * 0.3, 9, dt));
+        leftArmRig.shoulderPivot.rotation.set(damp(leftArmRig.shoulderPivot.rotation.x, -0.8 + wob, 10, dt), 0, damp(leftArmRig.shoulderPivot.rotation.z, -0.7, 10, dt));
+        rightArmRig.shoulderPivot.rotation.set(damp(rightArmRig.shoulderPivot.rotation.x, -0.6 - wob, 10, dt), 0, damp(rightArmRig.shoulderPivot.rotation.z, 0.72, 10, dt));
+        leftArmRig.elbowPivot.rotation.x = damp(leftArmRig.elbowPivot.rotation.x, -0.7 + wob * 0.4, 10, dt);
+        rightArmRig.elbowPivot.rotation.x = damp(rightArmRig.elbowPivot.rotation.x, -0.65 - wob * 0.4, 10, dt);
+        leftLegRig.hipPivot.rotation.set(damp(leftLegRig.hipPivot.rotation.x, -0.5 + wob * 0.5, 10, dt), 0, damp(leftLegRig.hipPivot.rotation.z, -0.25, 10, dt));
+        rightLegRig.hipPivot.rotation.set(damp(rightLegRig.hipPivot.rotation.x, -0.25 - wob * 0.5, 10, dt), 0, damp(rightLegRig.hipPivot.rotation.z, 0.28, 10, dt));
+        leftLegRig.kneePivot.rotation.x = damp(leftLegRig.kneePivot.rotation.x, 0.7 + Math.abs(wob) * 0.5, 10, dt);
+        rightLegRig.kneePivot.rotation.x = damp(rightLegRig.kneePivot.rotation.x, 0.5 + Math.abs(wob) * 0.4, 10, dt);
         return;
       }
 
       body.rotation.x = damp(body.rotation.x, 0, 12, dt);
+      body.rotation.z = damp(body.rotation.z, 0, 12, dt);
 
       // Seated vehicle driving posture
       if (state === 'sit') {

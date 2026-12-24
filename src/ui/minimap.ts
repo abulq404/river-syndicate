@@ -99,6 +99,23 @@ export class MinimapRenderer {
       } else if (b.kind === 'garage') {
         ctx.fillStyle = '#22d3ee';
         ctx.fillRect(px - 5, py - 5, 10, 10);
+      } else if (b.kind === 'gunshop') {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(px - 5, py - 5, 10, 10);
+        ctx.strokeStyle = '#09090b';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(px - 5, py - 5, 10, 10);
+      } else if (b.kind === 'hospital') {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(px - 5, py - 5, 10, 10);
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(px - 1.5, py - 4, 3, 8);
+        ctx.fillRect(px - 4, py - 1.5, 8, 3);
+      } else if (b.kind === 'loot') {
+        ctx.fillStyle = b.color ?? '#4ade80';
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.fill();
       } else if (b.kind === 'police') {
         ctx.fillStyle = b.flashing && blink ? '#ef4444' : '#3b82f6';
         ctx.beginPath();

@@ -23,24 +23,9 @@ declare global {
   }
 }
 
-function setBootStage(text: string): void {
-  if (window.__bootDebug && typeof window.__bootDebug.stage === 'function') {
-    window.__bootDebug.stage(text);
-  }
-}
-
 function reportError(title: string, err: unknown): void {
-  const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
-  if (window.__bootDebug && typeof window.__bootDebug.error === 'function') {
-    window.__bootDebug.error(title, msg);
-  } else if (typeof window.__showRuntimeError === 'function') {
-    window.__showRuntimeError(title, msg);
-  } else {
-    console.error(`[${title}]`, err);
-  }
+  console.error(`[${title}]`, err);
 }
-
-setBootStage('STAGE 3: MODULE STARTED');
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement | null;
 const uiRoot = document.getElementById('ui-root') as HTMLElement | null;
@@ -62,6 +47,7 @@ const safeFallbackEngine = {
   toggleCameraMode: () => settings.defaultCameraMode,
   unlockUnion: () => false,
   resetUnions: () => undefined,
+  buyGunShopItem: () => false,
   updateInput: () => undefined,
   requestRide: () => undefined,
   requestJump: () => undefined,
@@ -93,7 +79,6 @@ if (!uiRoot) {
         }
       }
     });
-    setBootStage('STAGE 4: UI MOUNTED');
   } catch (err) {
     reportError('UI INIT ERROR', err);
   }
@@ -106,7 +91,6 @@ const bootEngineAsync = async () => {
     return;
   }
   try {
-    setBootStage('STAGE 5: WEBGL INIT');
     const mod = await import('./engine/gameEngine');
     const EngineCtor = mod.RiverSyndicateEngine;
     engine = new EngineCtor(
@@ -115,9 +99,6 @@ const bootEngineAsync = async () => {
       save,
       (snapshot) => {
         if (ui) ui.updateHud(snapshot);
-      },
-      () => {
-        setBootStage('STAGE 6: FIRST FRAME RENDERED');
       }
     );
   } catch (err) {
@@ -144,7 +125,7 @@ document.addEventListener(
   'touchmove',
   (e) => {
     const target = e.target as HTMLElement | null;
-    if (!target || (!target.closest('.modal-body') && !target.closest('#boot-debug'))) {
+    if (!target || !target.closest('.modal-body')) {
       e.preventDefault();
     }
   },

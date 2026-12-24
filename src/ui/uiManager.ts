@@ -1,5 +1,5 @@
 import { MAP_REGISTRY } from '../maps/mapRegistry';
-import { GAME_IDENTITY, type HudSnapshot } from '../types/game';
+import { GAME_IDENTITY, GUN_SHOP_ITEMS, type HudSnapshot } from '../types/game';
 import {
   applyPresetToSettings,
   saveSettings,
@@ -46,6 +46,11 @@ export class UIManager {
   private unionPromptTextEl!: HTMLElement;
   private unionUnlockBtn!: HTMLButtonElement;
   private nearbyUnionId: string | null = null;
+  private gunShopPromptEl!: HTMLElement;
+  private gunShopOpenBtn!: HTMLButtonElement;
+  private popupLayerEl!: HTMLElement;
+  private bustedMeterEl!: HTMLElement;
+  private bustedFillEl!: HTMLElement;
   private missionBoxEl!: HTMLElement;
   private statusBannerEl!: HTMLElement;
   private lastResultKey = '';
@@ -154,10 +159,19 @@ export class UIManager {
           </div>
         </div>
 
+        <div id="popup-layer"></div>
+        <div id="busted-meter" class="busted-meter hidden">
+          <span>GETTING BUSTED</span>
+          <div class="busted-bar-track"><div id="busted-fill" class="busted-bar-fill" style="width:0%"></div></div>
+        </div>
         <div id="lockon-reticle" class="lockon-reticle hidden"></div>
         <div id="union-prompt" class="union-prompt hidden">
           <span id="union-prompt-text" class="union-prompt-text"></span>
           <button id="btn-unlock-union" class="union-unlock-btn">UNLOCK</button>
+        </div>
+        <div id="gunshop-prompt" class="union-prompt hidden">
+          <span class="union-prompt-text">GUN SHOP</span>
+          <button id="btn-open-gunshop" class="union-unlock-btn">OPEN</button>
         </div>
         <div id="toast-bar" class="toast-bar hidden"></div>
         <div id="speedo-pill" class="speedo-pill hidden"></div>
@@ -227,6 +241,11 @@ export class UIManager {
     this.unionPromptEl = document.getElementById('union-prompt')!;
     this.unionPromptTextEl = document.getElementById('union-prompt-text')!;
     this.unionUnlockBtn = document.getElementById('btn-unlock-union') as HTMLButtonElement;
+    this.gunShopPromptEl = document.getElementById('gunshop-prompt')!;
+    this.gunShopOpenBtn = document.getElementById('btn-open-gunshop') as HTMLButtonElement;
+    this.popupLayerEl = document.getElementById('popup-layer')!;
+    this.bustedMeterEl = document.getElementById('busted-meter')!;
+    this.bustedFillEl = document.getElementById('busted-fill')!;
     this.missionBoxEl = document.getElementById('mission-box')!;
     this.statusBannerEl = document.getElementById('status-banner')!;
     this.fpsEl = document.getElementById('hud-fps')!;
@@ -308,6 +327,9 @@ export class UIManager {
       if (this.nearbyUnionId) {
         this.engine.unlockUnion(this.nearbyUnionId);
       }
+    };
+    this.gunShopOpenBtn.onclick = () => {
+      this.openGunShopModal();
     };
 
     // Right action cluster
@@ -567,6 +589,26 @@ export class UIManager {
     // Damage vignette
     this.damageVignette.style.opacity = String(hud.damageFlash);
 
+    // Floating Pickup Popups (+৳ 250 / +AMMO / +HP / +ARMOR)
+    if (hud.floatingPopups && hud.floatingPopups.length > 0) {
+      this.popupLayerEl.innerHTML = hud.floatingPopups
+        .map(
+          (p) =>
+            `<div class="floating-popup" style="left:${(p.x * 100).toFixed(1)}%;top:${(p.y * 100).toFixed(1)}%;color:${p.color};opacity:${p.alpha.toFixed(2)}">${p.text}</div>`
+        )
+        .join('');
+    } else if (this.popupLayerEl.innerHTML !== '') {
+      this.popupLayerEl.innerHTML = '';
+    }
+
+    // Busted arrest progress meter
+    if (hud.bustedProgress > 0.04 && !hud.statusBanner) {
+      this.bustedMeterEl.classList.remove('hidden');
+      this.bustedFillEl.style.width = `${Math.round(hud.bustedProgress * 100)}%`;
+    } else {
+      this.bustedMeterEl.classList.add('hidden');
+    }
+
     // Locked Union Barrier Unlock Prompt
     if (hud.nearbyLockedUnion) {
       const u = hud.nearbyLockedUnion;
@@ -575,9 +617,11 @@ export class UIManager {
       this.unionPromptTextEl.textContent = `${u.name} • ৳ ${u.cost.toLocaleString()}`;
       this.unionUnlockBtn.disabled = !u.canAfford;
       this.unionUnlockBtn.classList.toggle('cant-afford', !u.canAfford);
+      this.gunShopPromptEl.classList.add('hidden');
     } else {
       this.nearbyUnionId = null;
       this.unionPromptEl.classList.add('hidden');
+      this.gunShopPromptEl.classList.toggle('hidden', !hud.nearGunShop || hud.inVehicle);
     }
 
     // Toast Notification
@@ -591,8 +635,8 @@ export class UIManager {
     // Status Banner / Replayable Mission Result Overlay
     if (hud.statusBanner) {
       const sb = hud.statusBanner;
-      if (sb.kind === 'wasted') {
-        this.statusBannerEl.className = 'status-banner wasted';
+      if (sb.kind === 'wasted' || sb.kind === 'busted') {
+        this.statusBannerEl.className = `status-banner ${sb.kind}`;
         this.statusBannerEl.innerHTML = `<h1>${sb.title}</h1><p>${sb.subtitle}</p>`;
       } else {
         this.statusBannerEl.classList.add('hidden');
@@ -642,6 +686,43 @@ export class UIManager {
   private closeModal(): void {
     this.activeModal = 'none';
     this.modalHost.innerHTML = '';
+  }
+
+  private openGunShopModal(): void {
+    const save = this.engine.getSave();
+    const rows = GUN_SHOP_ITEMS.map((item) => {
+      const canBuy = save.cash >= item.price;
+      return `
+        <div class="gunshop-row">
+          <div class="gunshop-info">
+            <strong>${item.name}</strong>
+            <span>${item.detail}</span>
+          </div>
+          <button class="union-unlock-btn ${canBuy ? '' : 'cant-afford'}" data-buy-id="${item.id}" ${canBuy ? '' : 'disabled'}>
+            ৳ ${item.price.toLocaleString()}
+          </button>
+        </div>`;
+    }).join('');
+
+    this.modalHost.innerHTML = `
+      <div class="modal-backdrop pointer-on">
+        <div class="modal-panel">
+          <div class="modal-header">
+            <h2>GUN SHOP — ৳ ${save.cash.toLocaleString()}</h2>
+            <button id="modal-close" class="close-btn">CLOSE</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:8px">${rows}</div>
+        </div>
+      </div>`;
+
+    document.getElementById('modal-close')!.onclick = () => this.closeModal();
+    this.modalHost.querySelectorAll('[data-buy-id]').forEach((btn) => {
+      (btn as HTMLButtonElement).onclick = () => {
+        const id = btn.getAttribute('data-buy-id')!;
+        this.engine.buyGunShopItem(id);
+        this.openGunShopModal();
+      };
+    });
   }
 
   private updateSetting<K extends keyof GameSettings>(key: K, val: GameSettings[K]): void {

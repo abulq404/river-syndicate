@@ -373,6 +373,86 @@ export class SoundEngine {
     src.stop(now + 0.22);
   }
 
+  public playPickup(kind: 'cash' | 'weapon' | 'medkit' | 'armor'): void {
+    if (!this.ctx) return;
+    const vol = this.masterGain * this.settings.sfxVolume;
+    if (vol <= 0.01) return;
+    if (kind === 'cash') {
+      this.playTone(987.77, 1318.5, 0.09, 'triangle', vol * 0.14);
+      setTimeout(() => this.playTone(1318.5, 1760, 0.15, 'triangle', vol * 0.16), 65);
+    } else if (kind === 'weapon') {
+      this.playTone(260, 420, 0.07, 'square', vol * 0.08);
+      setTimeout(() => this.playTone(540, 680, 0.11, 'triangle', vol * 0.12), 60);
+    } else if (kind === 'medkit') {
+      this.playTone(523.25, 659.25, 0.12, 'sine', vol * 0.15);
+      setTimeout(() => this.playTone(783.99, 1046.5, 0.16, 'sine', vol * 0.14), 85);
+    } else {
+      this.playTone(392, 523.25, 0.11, 'triangle', vol * 0.14);
+      setTimeout(() => this.playTone(659.25, 880, 0.15, 'sine', vol * 0.13), 70);
+    }
+  }
+
+  public playWarningBeep(): void {
+    if (!this.ctx) return;
+    const vol = this.masterGain * this.settings.sfxVolume * 0.1;
+    if (vol <= 0.005) return;
+    this.playTone(1040, 980, 0.09, 'square', vol);
+  }
+
+  public playBulletMetalHit(): void {
+    if (!this.ctx) return;
+    const vol = this.masterGain * this.settings.sfxVolume * 0.16;
+    if (vol <= 0.005) return;
+    const base = 1850 + Math.random() * 1100;
+    this.playTone(base, base * 0.42, 0.065, 'triangle', vol);
+    if (this.noiseBuffer) {
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2400 + Math.random() * 800, now);
+      bp.Q.value = 3.2;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(vol * 0.55, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(this.ctx.destination);
+      src.start(now);
+      src.stop(now + 0.06);
+    }
+  }
+
+  public playFireCrackle(): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    const vol = this.masterGain * this.settings.sfxVolume * 0.085;
+    if (vol <= 0.004) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'bandpass';
+    hp.frequency.setValueAtTime(1400 + Math.random() * 900, now);
+    hp.Q.value = 1.6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(vol, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    src.connect(hp);
+    hp.connect(g);
+    g.connect(this.ctx.destination);
+    src.start(now);
+    src.stop(now + 0.095);
+  }
+
+  public playBusted(): void {
+    if (!this.ctx) return;
+    const vol = this.masterGain * this.settings.sfxVolume * 0.18;
+    if (vol <= 0.01) return;
+    this.playTone(440, 220, 0.28, 'sawtooth', vol);
+    setTimeout(() => this.playTone(293.66, 146.83, 0.42, 'sawtooth', vol), 220);
+  }
+
   private playTone(
     startFreq: number,
     endFreq: number,

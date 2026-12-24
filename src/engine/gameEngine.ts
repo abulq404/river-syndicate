@@ -5,12 +5,15 @@ import { SoundEngine } from '../audio/soundEngine';
 import { createCharacter, type ArticulatedCharacter, type CharacterAnimState } from './characters';
 import { createVehicle, type VehicleRig } from './vehicles';
 import { buildBorhanuddinWorld, type WorldHandles } from './worldBuilder';
+import { LootSystem } from './lootSystem';
 import { MissionNavigation3D } from '../missions/missionSystem';
 import {
+  GUN_SHOP_ITEMS,
   VEHICLE_STATS,
   WEAPON_LIST,
   type ActiveMissionState,
   type CharacterRole,
+  type FloatingPopup,
   type GameScreen,
   type HudSnapshot,
   type InputState,
@@ -54,6 +57,14 @@ interface NpcEntity {
   staggerTimer: number;
   tumbleTimer: number;
   hitCooldown: number;
+  lastImpactVx: number;
+  lastImpactVy: number;
+  lastImpactVz: number;
+  lastImpactSpin: number;
+  corpseAge: number;
+  spawnX: number;
+  spawnZ: number;
+  variant: number;
 }
 
 interface VehicleEntity {
@@ -86,6 +97,11 @@ interface VehicleEntity {
   hornCooldown: number;
   crashCooldown: number;
   destroyed: boolean;
+  burning: boolean;
+  driverFled: boolean;
+  smokeTimer: number;
+  crackleTimer: number;
+  wreckTimer: number;
   sirenActive: boolean;
   occupiedByPlayer: boolean;
   shootCooldown: number;
@@ -213,10 +229,25 @@ export class RiverSyndicateEngine {
   private camCurrentPos = new THREE.Vector3(-40, 8, -14);
   private camCurrentLook = new THREE.Vector3(-40, 2, -26);
 
-  // Wanted / Police Heat
+  // Wanted / Police Heat & Busted state
   private wantedHeat = 0; // 0..5
   private wantedEvadeTimer = 0;
   private policeSpawnTimer = 0;
+  private bustedTimer = 0;
+  private respawnTarget: 'hospital' | 'thana' = 'hospital';
+
+  // Classic Gangstar world locations (clear road-frontage lots)
+  private readonly hospitalSpawn = { x: -22, z: -88, yaw: Math.PI };
+  private readonly thanaSpawn = { x: -52, z: -98, yaw: Math.PI * 0.5 };
+  private readonly gunShopPos = { x: -24, z: -34, radius: 6.5 };
+
+  // Loot, Floating Popups & Vehicle Alarm FX
+  private lootSystem!: LootSystem;
+  private popups: { id: number; text: string; color: string; x: number; y: number; z: number; age: number; maxAge: number }[] = [];
+  private popupCounter = 1;
+  private vehicleAlarmTimer = 0;
+  private vehicleSmokeTimer = 0;
+  private gunShopRing: THREE.Mesh | null = null;
 
   // Entities & FX
   private npcs: NpcEntity[] = [];
@@ -224,6 +255,8 @@ export class RiverSyndicateEngine {
   private tracers: TracerFX[] = [];
   private particles: ParticleFX[] = [];
   private grenades: GrenadeFX[] = [];
+  private shockwaves: { mesh: THREE.Mesh; life: number; maxLife: number; maxScale: number }[] = [];
+  private fireballs: { mesh: THREE.Mesh; life: number; maxLife: number; maxScale: number }[] = [];
   private unionBarriers: UnionBarrierRuntime[] = [];
   private extraColliders: { minX: number; maxX: number; minZ: number; maxZ: number }[] = [];
 
@@ -258,9 +291,11 @@ export class RiverSyndicateEngine {
   private firstFrameFired = false;
   private hudEmitAccum = 0;
 
-  // Shared FX geometry
+  // Shared FX geometry & scratch vectors
   private particleGeo = new THREE.SphereGeometry(0.45, 6, 6);
   private projVec = new THREE.Vector3();
+  private camFwdScratch = new THREE.Vector3();
+  private camRightScratch = new THREE.Vector3();
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -297,7 +332,12 @@ export class RiverSyndicateEngine {
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.Fog('#b3d4f0', 130, settings.drawDistance + 40);
 
-    this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / Math.max(1, window.innerHeight), 0.6, settings.drawDistance + 420);
+    this.camera = new THREE.PerspectiveCamera(
+      62,
+      window.innerWidth / Math.max(1, window.innerHeight),
+      0.6,
+      Math.max(1250, settings.drawDistance + 650)
+    );
 
     // Gameloft Gangstar-style 3D Navigation System
     this.nav3d = new MissionNavigation3D(this.scene);
@@ -364,7 +404,8 @@ export class RiverSyndicateEngine {
   }
 
   private buildWorld(): void {
-    this.world = buildBorhanuddinWorld(this.scene, this.map, this.settings.dynamicShadows);
+    const maxAniso = Math.min(8, Math.max(1, this.renderer.capabilities?.getMaxAnisotropy?.() ?? 4));
+    this.world = buildBorhanuddinWorld(this.scene, this.map, this.settings.dynamicShadows, maxAniso);
 
     // Player rig
     this.playerRig = createCharacter('player');
@@ -416,6 +457,142 @@ export class RiverSyndicateEngine {
 
     this.buildUnionBarriers();
     this.buildExtraWorldColliders();
+    this.initLootAndGunShop();
+  }
+
+  private initLootAndGunShop(): void {
+    this.lootSystem = new LootSystem(this.scene);
+
+    // Static respawning Health Medkits around key Borhanuddin locations
+    const medSpots: [number, number][] = [
+      [this.hospitalSpawn.x + 3.5, this.hospitalSpawn.z], // Borhanuddin Hospital
+      [-32, -64], // Town Bazar
+      [42, 110], // Dorun Bazar
+      [-148, -68], // Khayer Hat
+      [48, -206] // Power Plant perimeter
+    ];
+    for (const [x, z] of medSpots) {
+      this.lootSystem.spawnLoot({
+        kind: 'medkit',
+        x,
+        y: this.world.getGroundHeight(x, z),
+        z,
+        healAmount: 50,
+        isStatic: true
+      });
+    }
+
+    // Static respawning Tactical Armor Vests
+    const armorSpots: [number, number][] = [
+      [-58, -94], // Outside Borhanuddin Thana
+      [164, 114], // Chan Miar Hat
+      [-26, 232], // Akota Bazar
+      [216, 18] // Mirzakalu Port
+    ];
+    for (const [x, z] of armorSpots) {
+      this.lootSystem.spawnLoot({
+        kind: 'armor',
+        x,
+        y: this.world.getGroundHeight(x, z),
+        z,
+        armorAmount: 60,
+        isStatic: true
+      });
+    }
+
+    // Streetfront Gun Shop marker kiosk & glowing ring at Town Bazar / R890 frontage
+    const gy = this.world.getGroundHeight(this.gunShopPos.x, this.gunShopPos.z);
+    const shopGroup = new THREE.Group();
+    shopGroup.position.set(this.gunShopPos.x, gy, this.gunShopPos.z);
+
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(1.75, 2.15, 28),
+      new THREE.MeshBasicMaterial({
+        color: '#f59e0b',
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      })
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.06;
+    shopGroup.add(ring);
+    this.gunShopRing = ring;
+
+    // Compact glowing sign board
+    if (typeof document !== 'undefined') {
+      const sc = document.createElement('canvas');
+      sc.width = 256;
+      sc.height = 96;
+      const ctx = sc.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, 256, 96);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 8;
+        ctx.strokeRect(6, 6, 244, 84);
+        ctx.fillStyle = '#fde047';
+        ctx.font = 'bold 34px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('GUN SHOP', 128, 38);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = 'bold 18px sans-serif';
+        ctx.fillText('WEAPONS • ARMOR', 128, 68);
+      }
+      const tex = new THREE.CanvasTexture(sc);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+      sp.scale.set(3.8, 1.45, 1);
+      sp.position.y = 2.65;
+      shopGroup.add(sp);
+    }
+
+    this.scene.add(shopGroup);
+  }
+
+  public buyGunShopItem(itemId: string): boolean {
+    const item = GUN_SHOP_ITEMS.find((i) => i.id === itemId);
+    if (!item) return false;
+    if (this.save.cash < item.price) {
+      this.showToast(`NEED ৳ ${item.price.toLocaleString()}`, 'warn');
+      return false;
+    }
+    this.addCash(-item.price);
+    if (item.weaponId && item.ammoAmount) {
+      const cur = this.ammoMap[item.weaponId];
+      this.ammoMap[item.weaponId] = cur < 0 ? cur : cur + item.ammoAmount;
+      const idx = WEAPON_LIST.findIndex((w) => w.id === item.weaponId);
+      if (idx >= 0) this.currentWeaponIdx = idx;
+      this.spawnFloatingPopup(this.playerX, this.playerY + 2.0, this.playerZ, `+${item.name}`, '#fbbf24');
+      this.sound.playPickup('weapon');
+    } else if (item.armorAmount) {
+      this.playerArmor = Math.min(this.playerMaxArmor, this.playerArmor + item.armorAmount);
+      this.spawnFloatingPopup(this.playerX, this.playerY + 2.0, this.playerZ, `+ARMOR FULL`, '#38bdf8');
+      this.sound.playPickup('armor');
+    } else if (item.healAmount) {
+      this.playerHp = Math.min(this.playerMaxHp, this.playerHp + item.healAmount);
+      this.spawnFloatingPopup(this.playerX, this.playerY + 2.0, this.playerZ, `+HP FULL`, '#f87171');
+      this.sound.playPickup('medkit');
+    }
+    this.showToast(`BOUGHT ${item.name}`, 'cash');
+    this.haptic(30);
+    return true;
+  }
+
+  private spawnFloatingPopup(x: number, y: number, z: number, text: string, color: string): void {
+    this.popups.push({
+      id: this.popupCounter++,
+      text,
+      color,
+      x,
+      y,
+      z,
+      age: 0,
+      maxAge: 1.25
+    });
   }
 
   private getVehicleMass(type: VehicleType): number {
@@ -869,6 +1046,11 @@ export class RiverSyndicateEngine {
       hornCooldown: 0.8 + Math.random() * 1.2,
       crashCooldown: 0,
       destroyed: false,
+      burning: false,
+      driverFled: false,
+      smokeTimer: 0,
+      crackleTimer: 0,
+      wreckTimer: 25,
       sirenActive: false,
       occupiedByPlayer: false,
       shootCooldown: 1.5
@@ -913,7 +1095,15 @@ export class RiverSyndicateEngine {
       velY: 0,
       staggerTimer: 0,
       tumbleTimer: 0,
-      hitCooldown: 0
+      hitCooldown: 0,
+      lastImpactVx: 0,
+      lastImpactVy: 3.4,
+      lastImpactVz: 0,
+      lastImpactSpin: 0,
+      corpseAge: 0,
+      spawnX: x,
+      spawnZ: z,
+      variant
     };
     this.npcs.push(npc);
     return npc;
@@ -942,7 +1132,7 @@ export class RiverSyndicateEngine {
     this.settings = settings;
     this.sound.updateSettings(settings);
     this.renderer.shadowMap.enabled = settings.dynamicShadows === 'soft';
-    this.camera.far = settings.drawDistance + 380;
+    this.camera.far = Math.max(1250, settings.drawDistance + 650);
     this.camera.updateProjectionMatrix();
     if (this.scene.fog instanceof THREE.Fog) {
       this.scene.fog.far = settings.drawDistance;
@@ -1152,19 +1342,34 @@ export class RiverSyndicateEngine {
   public respawnPlayer(): void {
     this.playerDead = false;
     this.playerHp = this.playerMaxHp;
-    this.playerArmor = 60;
+    this.playerArmor = this.respawnTarget === 'thana' ? 40 : 60;
     this.wantedHeat = 0;
+    this.wantedEvadeTimer = 0;
+    this.bustedTimer = 0;
     this.statusBanner = null;
     if (this.playerVehicle) {
       this.playerVehicle.occupiedByPlayer = false;
       this.playerVehicle = null;
     }
-    this.playerX = this.map.playerSpawn.x;
-    this.playerZ = this.map.playerSpawn.z;
+    const target = this.respawnTarget === 'thana' ? this.thanaSpawn : this.hospitalSpawn;
+    this.playerX = target.x;
+    this.playerZ = target.z;
     this.playerY = this.world.getGroundHeight(this.playerX, this.playerZ);
-    this.playerYaw = this.map.playerSpawn.yaw;
+    this.playerYaw = target.yaw;
     this.camYaw = this.playerYaw;
-    this.showToast('RESPAWNED AT TALUKDER HAT', 'info');
+    this.playerKnockVx = 0;
+    this.playerKnockVz = 0;
+    this.playerTumbleTimer = 0;
+    this.playerStaggerTimer = 0;
+    this.playerRig.root.visible = true;
+    this.playerRig.resetRagdoll();
+    this.showToast(
+      this.respawnTarget === 'thana'
+        ? 'RELEASED FROM BORHANUDDIN THANA'
+        : 'DISCHARGED FROM BORHANUDDIN HOSPITAL',
+      'info'
+    );
+    this.respawnTarget = 'hospital';
   }
 
   private clearMissionEntities(): void {
@@ -1395,31 +1600,71 @@ export class RiverSyndicateEngine {
       let hitNpc: NpcEntity | null = null;
       let hitVehicle: VehicleEntity | null = null;
 
+      let hitCorpse: NpcEntity | null = null;
       for (const n of this.npcs) {
-        if (!n.alive) continue;
         const dx = n.x - origin.x;
         const dz = n.z - origin.z;
         const proj = dx * dirX + dz * dirZ;
         if (proj < 0 || proj > bestDist) continue;
         const perp = Math.abs(dx * -dirZ + dz * dirX);
         if (perp < 1.15) {
-          bestDist = proj;
-          hitNpc = n;
-          hitVehicle = null;
+          if (n.alive) {
+            bestDist = proj;
+            hitNpc = n;
+            hitCorpse = null;
+            hitVehicle = null;
+          } else if (n.rig.isRagdollActive() && perp < 0.95) {
+            hitCorpse = n;
+          }
         }
       }
 
       for (const v of this.vehicles) {
         if (v.occupiedByPlayer || v.destroyed) continue;
-        const dx = v.x - origin.x;
-        const dz = v.z - origin.z;
-        const proj = dx * dirX + dz * dirZ;
-        if (proj < 0 || proj > bestDist) continue;
-        const perp = Math.abs(dx * -dirZ + dz * dirX);
-        if (perp < VEHICLE_STATS[v.type].halfWidth + 0.9) {
-          bestDist = proj;
+        // Oriented bounding box (OBB) slab raycast in vehicle local XZ space
+        const stats = VEHICLE_STATS[v.type];
+        const sinY = Math.sin(v.yaw);
+        const cosY = Math.cos(v.yaw);
+        const rx = origin.x - v.x;
+        const rz = origin.z - v.z;
+        // Local coordinates: +Z forward along vehicle yaw, +X right
+        const localOX = rx * cosY - rz * sinY;
+        const localOZ = rx * sinY + rz * cosY;
+        const localDX = dirX * cosY - dirZ * sinY;
+        const localDZ = dirX * sinY + dirZ * cosY;
+        const hx = stats.halfWidth + 0.18;
+        const hz = stats.halfLength + 0.22;
+
+        let tMin = 0;
+        let tMax = bestDist;
+        let hit = true;
+        if (Math.abs(localDX) < 1e-5) {
+          if (localOX < -hx || localOX > hx) hit = false;
+        } else {
+          let t1 = (-hx - localOX) / localDX;
+          let t2 = (hx - localOX) / localDX;
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          tMin = Math.max(tMin, t1);
+          tMax = Math.min(tMax, t2);
+          if (tMin > tMax) hit = false;
+        }
+        if (hit) {
+          if (Math.abs(localDZ) < 1e-5) {
+            if (localOZ < -hz || localOZ > hz) hit = false;
+          } else {
+            let t1 = (-hz - localOZ) / localDZ;
+            let t2 = (hz - localOZ) / localDZ;
+            if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+            tMin = Math.max(tMin, t1);
+            tMax = Math.min(tMax, t2);
+            if (tMin > tMax) hit = false;
+          }
+        }
+        if (hit && tMin >= 0 && tMin < bestDist) {
+          bestDist = tMin;
           hitVehicle = v;
           hitNpc = null;
+          hitCorpse = null;
         }
       }
 
@@ -1431,57 +1676,163 @@ export class RiverSyndicateEngine {
       }
 
       if (hitNpc) {
-        this.damageNpc(hitNpc, weapon.damage);
+        const kickSpd = weapon.id === 'shotgun' ? 8.5 : weapon.id === 'fist' ? 4.2 : 5.4;
+        this.damageNpc(hitNpc, weapon.damage, dirX * kickSpd, 3.6, dirZ * kickSpd);
         this.spawnBurst(hitNpc.x, hitNpc.y + 1.1, hitNpc.z, '#ef4444', 5);
       } else if (hitVehicle) {
-        this.damageVehicle(hitVehicle, weapon.damage);
-        this.spawnBurst(endX, origin.y - 0.2, endZ, '#facc15', 4);
+        const hitY = Math.max(hitVehicle.y + 0.55, origin.y - 0.15);
+        this.damageVehicle(hitVehicle, weapon.damage, true);
+        hitVehicle.rig.applyImpactJolt(
+          (Math.random() - 0.5) * 0.08,
+          (dirX * Math.cos(hitVehicle.yaw) - dirZ * Math.sin(hitVehicle.yaw)) * 0.075
+        );
+        // Bright metallic spark burst + metallic ricochet SFX
+        this.spawnBurst(endX, hitY, endZ, '#fde047', 6);
+        this.spawnBurst(endX, hitY, endZ, '#fb923c', 3);
+        if (weapon.id !== 'fist') {
+          this.sound.playBulletMetalHit();
+        }
+        // Panic civilian/police drivers when shot (accelerate away before ignition)
+        if (!hitVehicle.destroyed && hitVehicle.isTraffic && !hitVehicle.burning) {
+          hitVehicle.cruiseSpeed = Math.max(hitVehicle.cruiseSpeed, 15.5);
+        }
+      } else if (hitCorpse && weapon.id !== 'fist') {
+        // Elastic ragdoll wobble/jiggle when shooting a fallen body
+        hitCorpse.rig.impulseRagdoll(dirX * 4.2, 2.5, dirZ * 4.2, (Math.random() - 0.5) * 4.5);
+        this.spawnBurst(hitCorpse.x, hitCorpse.y + 0.35, hitCorpse.z, '#ef4444', 3);
       }
     }
   }
 
-  private damageNpc(npc: NpcEntity, amount: number): void {
+  private damageNpc(
+    npc: NpcEntity,
+    amount: number,
+    impactVx?: number,
+    impactVy?: number,
+    impactVz?: number,
+    impactSpin?: number
+  ): void {
     if (!npc.alive) return;
     npc.hp -= amount;
+    if (impactVx !== undefined) npc.lastImpactVx = impactVx;
+    if (impactVy !== undefined) npc.lastImpactVy = impactVy;
+    if (impactVz !== undefined) npc.lastImpactVz = impactVz;
+    if (impactSpin !== undefined) npc.lastImpactSpin = impactSpin;
+
     if (npc.role === 'police') this.raiseWanted(0.85);
     else if (npc.role === 'civilian') this.raiseWanted(0.5);
 
     if (npc.hp <= 0) {
       npc.alive = false;
       npc.hp = 0;
-      npc.respawnTimer = 28;
+      npc.corpseAge = 0;
+      npc.respawnTimer = 18;
       this.save.totalTakedowns++;
       this.spawnBurst(npc.x, npc.y + 1.0, npc.z, '#ef4444', 10);
 
+      // Trigger real-time elastic ragdoll tumble & bounce!
+      const ivx = npc.lastImpactVx + npc.knockVx * 0.55;
+      const ivy = Math.max(3.2, npc.lastImpactVy + Math.max(0, npc.velY * 0.5));
+      const ivz = npc.lastImpactVz + npc.knockVz * 0.55;
+      npc.rig.triggerRagdoll(ivx, ivy, ivz, npc.lastImpactSpin || (Math.random() - 0.5) * 7.5);
+
+      // CLASSIC GANGSTAR RULE: NEVER auto-add cash on kill!
+      // Spawn glowing 3D ground loot drops players must physically walk over.
+      const gy = this.world.getGroundHeight(npc.x, npc.z);
       if (npc.role === 'rival') {
-        this.addCash(350);
-        this.sound.playCash();
-        this.showToast('+৳350 SYNDICATE TAKEDOWN', 'cash');
+        const cashVal = 250 + Math.floor(Math.random() * 5) * 50; // ৳ 250 - ৳ 450
+        this.lootSystem.spawnLoot({
+          kind: 'cash',
+          x: npc.x + (Math.random() - 0.5) * 1.1,
+          y: gy,
+          z: npc.z + (Math.random() - 0.5) * 1.1,
+          cashAmount: cashVal
+        });
+        const dropRoll = Math.random();
+        if (dropRoll < 0.45) {
+          const wPool: WeaponId[] = ['smg', 'shotgun', 'ar'];
+          const wid = wPool[Math.floor(Math.random() * wPool.length)];
+          this.lootSystem.spawnLoot({
+            kind: 'weapon',
+            x: npc.x + (Math.random() - 0.5) * 2.2,
+            y: gy,
+            z: npc.z + (Math.random() - 0.5) * 2.2,
+            weaponId: wid,
+            ammoAmount: wid === 'shotgun' ? 12 : 45
+          });
+        } else if (dropRoll < 0.65) {
+          this.lootSystem.spawnLoot({
+            kind: 'medkit',
+            x: npc.x + (Math.random() - 0.5) * 2.0,
+            y: gy,
+            z: npc.z + (Math.random() - 0.5) * 2.0,
+            healAmount: 35
+          });
+        }
       } else if (npc.role === 'police') {
+        // Police drop ammo/weapon pickups only (zero cash!) + raise wanted level
         this.raiseWanted(1.0);
-        this.addCash(200);
+        const wPool: WeaponId[] = ['smg', 'shotgun', 'pistol'];
+        const wid = wPool[Math.floor(Math.random() * wPool.length)];
+        this.lootSystem.spawnLoot({
+          kind: 'weapon',
+          x: npc.x + (Math.random() - 0.5) * 1.2,
+          y: gy,
+          z: npc.z + (Math.random() - 0.5) * 1.2,
+          weaponId: wid,
+          ammoAmount: wid === 'shotgun' ? 10 : wid === 'pistol' ? 30 : 40
+        });
       } else {
         this.raiseWanted(0.95);
+        const cashVal = 100 + Math.floor(Math.random() * 4) * 50; // ৳ 100 - ৳ 250
+        this.lootSystem.spawnLoot({
+          kind: 'cash',
+          x: npc.x + (Math.random() - 0.5) * 1.0,
+          y: gy,
+          z: npc.z + (Math.random() - 0.5) * 1.0,
+          cashAmount: cashVal
+        });
+        if (Math.random() < 0.16) {
+          this.lootSystem.spawnLoot({
+            kind: 'medkit',
+            x: npc.x + (Math.random() - 0.5) * 1.8,
+            y: gy,
+            z: npc.z + (Math.random() - 0.5) * 1.8,
+            healAmount: 25
+          });
+        }
       }
       persistSave(this.save);
     }
   }
 
-  private damageVehicle(v: VehicleEntity, amount: number): void {
+  private damageVehicle(v: VehicleEntity, amount: number, fromGunshot = false): void {
     if (v.destroyed) return;
     v.hp -= amount;
-    if (v.isPolice) this.raiseWanted(0.45);
+    if (v.isPolice) {
+      this.raiseWanted(fromGunshot ? 0.55 : 0.45);
+    } else if (fromGunshot && !v.isConvoy) {
+      this.raiseWanted(0.25);
+    }
+    if (v.hp / v.maxHp < 0.15 && v.hp > 0 && !v.burning) {
+      v.burning = true;
+      v.crackleTimer = 0.05;
+      this.sound.playFireCrackle();
+    }
     if (v.hp <= 0) {
       v.hp = 0;
+      v.burning = false;
       v.destroyed = true;
-      this.triggerExplosion(v.x, v.y + 1.0, v.z, 10.5);
+      v.wreckTimer = 25;
+      v.isTraffic = false;
+      this.triggerExplosion(v.x, v.y + 1.0, v.z, 11.5);
       if (v.isConvoy) {
         this.addCash(1200);
         this.showToast('CONVOY TRUCK DESTROYED! +৳1,200', 'cash');
       }
       if (v.occupiedByPlayer) {
         this.exitVehicle();
-        this.damagePlayer(45);
+        this.damagePlayer(45, 'Vehicle Explosion');
       }
     }
   }
@@ -1500,7 +1851,9 @@ export class RiverSyndicateEngine {
     if (this.playerHp <= 0) {
       this.playerHp = 0;
       this.playerDead = true;
-      const hospitalFee = Math.min(this.save.cash, 500);
+      this.respawnTarget = 'hospital';
+      this.playerRig.triggerRagdoll(this.playerKnockVx * 0.6, 4.8, this.playerKnockVz * 0.6, 4.2);
+      const hospitalFee = Math.min(this.save.cash, 400);
       if (hospitalFee > 0) {
         this.save.cash -= hospitalFee;
         persistSave(this.save);
@@ -1511,26 +1864,91 @@ export class RiverSyndicateEngine {
         subtitle:
           hospitalFee > 0
             ? `${cause ? cause + ' • ' : ''}Hospital Fee: -৳${hospitalFee.toLocaleString()}`
-            : `${cause ? cause + ' • ' : ''}Respawning at Talukder Hat...`
+            : `${cause ? cause + ' • ' : ''}Borhanuddin Hospital`
       };
       this.statusBannerTimer = 3.2;
       this.sound.playExplosion();
     }
   }
 
+  private triggerBusted(): void {
+    if (this.playerDead || this.screen !== 'playing') return;
+    this.playerDead = true;
+    this.bustedTimer = 0;
+    this.respawnTarget = 'thana';
+    const fine = Math.min(this.save.cash, 500);
+    if (fine > 0) {
+      this.save.cash -= fine;
+      persistSave(this.save);
+    }
+    // Classic Gangstar rule: police confiscate non-pistol ammo on arrest
+    this.ammoMap.smg = Math.floor(this.ammoMap.smg * 0.25);
+    this.ammoMap.shotgun = 0;
+    this.ammoMap.ar = 0;
+    this.ammoMap.grenade = 0;
+    this.currentWeaponIdx = 1; // Pistol fallback
+    this.wantedHeat = 0;
+    this.wantedEvadeTimer = 0;
+    this.statusBanner = {
+      kind: 'busted',
+      title: 'BUSTED',
+      subtitle:
+        fine > 0
+          ? `Borhanuddin Thana • Fine: -৳${fine.toLocaleString()} • Ammo Confiscated`
+          : 'Borhanuddin Thana • Weapons Confiscated'
+    };
+    this.statusBannerTimer = 3.2;
+    this.sound.playBusted();
+    this.haptic(160);
+  }
+
   private triggerExplosion(x: number, y: number, z: number, radius: number): void {
     this.sound.playExplosion();
-    this.shakeAmount = 0.85;
-    this.haptic(140);
-    this.spawnBurst(x, y, z, '#f97316', 22);
-    this.spawnBurst(x, y + 0.6, z, '#facc15', 14);
-    this.spawnBurst(x, y + 1.2, z, '#374151', 12);
+    this.shakeAmount = 0.95;
+    this.haptic(180);
+    this.spawnBurst(x, y, z, '#f97316', 24);
+    this.spawnBurst(x, y + 0.6, z, '#facc15', 16);
+    this.spawnBurst(x, y + 1.2, z, '#1f2937', 14);
+
+    // 3D expanding fireball core
+    const fb = new THREE.Mesh(
+      new THREE.SphereGeometry(1.0, 12, 10),
+      new THREE.MeshBasicMaterial({ color: '#ff8811', transparent: true, opacity: 0.92, depthWrite: false })
+    );
+    fb.position.set(x, y + 0.4, z);
+    this.scene.add(fb);
+    this.fireballs.push({ mesh: fb, life: 0.58, maxLife: 0.58, maxScale: radius * 0.52 });
+
+    // Expanding ground shockwave ring
+    const sw = new THREE.Mesh(
+      new THREE.RingGeometry(0.65, 1.0, 28),
+      new THREE.MeshBasicMaterial({
+        color: '#fde047',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false
+      })
+    );
+    sw.rotation.x = -Math.PI * 0.5;
+    sw.position.set(x, Math.max(0.18, y - 0.72), z);
+    this.scene.add(sw);
+    this.shockwaves.push({ mesh: sw, life: 0.52, maxLife: 0.52, maxScale: radius * 1.15 });
 
     for (const n of this.npcs) {
-      if (!n.alive) continue;
-      const d = Math.hypot(n.x - x, n.z - z);
+      const dx = n.x - x;
+      const dz = n.z - z;
+      const d = Math.hypot(dx, dz);
       if (d < radius) {
-        this.damageNpc(n, 140 * (1 - d / radius));
+        const falloff = 1 - d / radius;
+        const nx = dx / (d || 1);
+        const nz = dz / (d || 1);
+        const launch = 11 + falloff * 13;
+        if (n.alive) {
+          this.damageNpc(n, 140 * falloff, nx * launch, 6.2 + falloff * 5.2, nz * launch, (Math.random() - 0.5) * 14);
+        } else if (n.rig.isRagdollActive()) {
+          n.rig.impulseRagdoll(nx * launch * 0.9, 5.5 + falloff * 4.5, nz * launch * 0.9, (Math.random() - 0.5) * 12);
+        }
       }
     }
     for (const v of this.vehicles) {
@@ -1542,7 +1960,7 @@ export class RiverSyndicateEngine {
     }
     const pd = Math.hypot(this.playerX - x, this.playerZ - z);
     if (pd < radius * 0.85) {
-      this.damagePlayer(55 * (1 - pd / radius));
+      this.damagePlayer(55 * (1 - pd / radius), 'Explosion');
     }
   }
 
@@ -1681,8 +2099,9 @@ export class RiverSyndicateEngine {
         this.sound.playThunder();
       }
 
+      const showLights = env.isNight || env.timeLabel === 'SUNSET';
       if (this.screen === 'playing') {
-        this.stepSimulation(dt, env.isNight);
+        this.stepSimulation(dt, showLights);
       } else if (this.screen === 'splash' || this.screen === 'menu') {
         // Live cinematic drone showcase over Borhanuddin
         const orbitA = this.elapsed * 0.14;
@@ -1692,7 +2111,7 @@ export class RiverSyndicateEngine {
         this.camera.lookAt(-12, 4, -55);
         // Animate ambient traffic gently on menu
         for (const v of this.vehicles) {
-          v.rig.updateVisuals(dt, this.elapsed, 6, 0, v.hp / v.maxHp, env.isNight, v.isPolice);
+          v.rig.updateVisuals(dt, this.elapsed, 6, 0, v.hp / v.maxHp, showLights, v.isPolice);
         }
       }
 
@@ -1744,7 +2163,7 @@ export class RiverSyndicateEngine {
       if (this.statusBannerTimer <= 0) {
         const kind = this.statusBanner?.kind;
         this.statusBanner = null;
-        if (kind === 'wasted') {
+        if (kind === 'wasted' || kind === 'busted') {
           this.respawnPlayer();
         }
       }
@@ -1813,29 +2232,44 @@ export class RiverSyndicateEngine {
         this.playerVehicle.z
       );
       this.playerRig.root.rotation.y = this.playerVehicle.yaw;
+      this.playerRig.root.rotation.z =
+        this.playerVehicle.type === 'bike' ? this.playerVehicle.rig.chassis.rotation.z : 0;
       this.playerRig.blobShadow.visible = false;
     } else {
       this.playerRig.root.position.set(this.playerX, this.playerY, this.playerZ);
       this.playerRig.root.rotation.y = this.playerYaw;
+      this.playerRig.root.rotation.z = 0;
       this.playerRig.blobShadow.visible = this.settings.dynamicShadows === 'blob';
     }
-    this.playerRig.updateAnim(
-      dt,
-      this.elapsed,
-      playerAnim,
-      this.playerRecoil,
-      this.currentWeaponIdx > 0 && !this.playerVehicle
-    );
+    if (this.playerDead && !this.playerVehicle && this.playerRig.isRagdollActive()) {
+      const rp = this.playerRig.updateRagdoll(dt, this.world.getGroundHeight(this.playerX, this.playerZ));
+      this.playerX = rp.x;
+      this.playerZ = rp.z;
+    } else {
+      this.playerRig.updateAnim(
+        dt,
+        this.elapsed,
+        playerAnim,
+        this.playerRecoil,
+        this.currentWeaponIdx > 0 && !this.playerVehicle
+      );
+    }
 
     // Update NPCs, Vehicles & Solid OBB Collision Solvers
     const nearestPoliceDist = this.stepNpcs(dt);
     this.stepVehicles(dt, isNight);
     this.resolveAllVehicleCollisions(dt);
     this.resolveAllVehicleHumanCollisions(dt);
+    this.stepLootAndPopups(dt);
     this.stepWantedSystem(dt, nearestPoliceDist);
     this.stepMissionLogic(dt);
     this.stepFX(dt);
     this.updateCamera(dt);
+
+    if (this.gunShopRing) {
+      const p = 1 + Math.sin(this.elapsed * 3.2) * 0.08;
+      this.gunShopRing.scale.set(p, p, 1);
+    }
 
     // Update continuous Web Audio loops
     const spdRatio = this.playerVehicle
@@ -1849,6 +2283,48 @@ export class RiverSyndicateEngine {
       nearestPoliceDist,
       Math.floor(this.wantedHeat)
     );
+  }
+
+  private stepLootAndPopups(dt: number): void {
+    const canCollect = !this.playerDead && !this.playerVehicle;
+    const collected = this.lootSystem.update(dt, this.elapsed, this.playerX, this.playerZ, canCollect, 2.2);
+    for (const c of collected) {
+      this.sound.playPickup(c.kind);
+      this.haptic(25);
+      if (c.kind === 'cash' && c.cashAmount) {
+        this.addCash(c.cashAmount);
+        this.spawnFloatingPopup(c.x, c.y, c.z, `+৳ ${c.cashAmount.toLocaleString()}`, '#4ade80');
+      } else if (c.kind === 'weapon' && c.weaponId) {
+        const amt = c.ammoAmount ?? 30;
+        const cur = this.ammoMap[c.weaponId];
+        if (cur >= 0) this.ammoMap[c.weaponId] = cur + amt;
+        const wDef = WEAPON_LIST.find((w) => w.id === c.weaponId);
+        this.spawnFloatingPopup(
+          c.x,
+          c.y,
+          c.z,
+          `+${amt} ${wDef?.shortName ?? 'AMMO'}`,
+          '#fbbf24'
+        );
+      } else if (c.kind === 'medkit') {
+        const heal = c.healAmount ?? 40;
+        this.playerHp = Math.min(this.playerMaxHp, this.playerHp + heal);
+        this.spawnFloatingPopup(c.x, c.y, c.z, `+${heal} HP`, '#f87171');
+      } else if (c.kind === 'armor') {
+        const arm = c.armorAmount ?? 50;
+        this.playerArmor = Math.min(this.playerMaxArmor, this.playerArmor + arm);
+        this.spawnFloatingPopup(c.x, c.y, c.z, `+${arm} ARMOR`, '#7dd3fc');
+      }
+    }
+
+    // Age floating popups
+    for (let i = this.popups.length - 1; i >= 0; i--) {
+      this.popups[i].age += dt;
+      this.popups[i].y += dt * 1.45;
+      if (this.popups[i].age >= this.popups[i].maxAge) {
+        this.popups.splice(i, 1);
+      }
+    }
   }
 
   private tryUseGarage(): void {
@@ -1889,12 +2365,32 @@ export class RiverSyndicateEngine {
 
     const moveSpeed = canSprint ? 11.2 : 6.4;
     if (mag > 0.08 && this.playerTumbleTimer <= 0.15) {
-      // Camera-relative movement in Live view, world-north in Drone view
-      const basisYaw = this.cameraMode === 'live' ? this.camYaw : Math.PI;
-      const forwardX = -Math.sin(basisYaw);
-      const forwardZ = -Math.cos(basisYaw);
-      const rightX = Math.cos(basisYaw);
-      const rightZ = -Math.sin(basisYaw);
+      let forwardX: number;
+      let forwardZ: number;
+      let rightX: number;
+      let rightZ: number;
+
+      if (this.cameraMode === 'drone') {
+        // Strict screen-space axes projected from active Drone camera onto XZ ground plane!
+        this.camera.getWorldDirection(this.camFwdScratch);
+        this.camFwdScratch.y = 0;
+        if (this.camFwdScratch.lengthSq() < 1e-6) {
+          this.camFwdScratch.set(0, 0, -1);
+        } else {
+          this.camFwdScratch.normalize();
+        }
+        this.camRightScratch.crossVectors(this.camFwdScratch, THREE.Object3D.DEFAULT_UP).normalize();
+        forwardX = this.camFwdScratch.x;
+        forwardZ = this.camFwdScratch.z;
+        rightX = this.camRightScratch.x;
+        rightZ = this.camRightScratch.z;
+      } else {
+        // Camera-relative movement in Live third-person view
+        forwardX = -Math.sin(this.camYaw);
+        forwardZ = -Math.cos(this.camYaw);
+        rightX = Math.cos(this.camYaw);
+        rightZ = -Math.sin(this.camYaw);
+      }
 
       const wx = rightX * mx + forwardX * my;
       const wz = rightZ * mx + forwardZ * my;
@@ -1908,7 +2404,12 @@ export class RiverSyndicateEngine {
         this.playerX = res.x;
         this.playerZ = res.z;
       }
-      this.playerYaw = Math.atan2(wx, wz);
+      // Smoothly rotate character to face exact movement direction
+      const targetYaw = Math.atan2(wx, wz);
+      let yawDiff = targetYaw - this.playerYaw;
+      while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+      while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+      this.playerYaw += yawDiff * Math.min(1, dt * 15);
     }
 
     // Apply vehicle knockback slide velocity
@@ -2066,14 +2567,46 @@ export class RiverSyndicateEngine {
 
     for (const n of this.npcs) {
       if (!n.alive) {
-        n.rig.updateAnim(dt, this.elapsed, 'die', 0, false);
-        if (!n.missionTag) {
-          n.respawnTimer -= dt;
-          if (n.respawnTimer <= 0) {
+        if (!n.rig.isRagdollActive()) {
+          n.rig.triggerRagdoll(n.lastImpactVx, Math.max(3.2, n.lastImpactVy), n.lastImpactVz, n.lastImpactSpin);
+        }
+        const gy = this.world.getGroundHeight(n.x, n.z);
+        const rag = n.rig.updateRagdoll(dt, gy);
+        // Clamp ragdoll outside solid walls/water
+        if (!this.world.isWaterAt(rag.x, rag.z)) {
+          const safe = this.resolveStaticCollisions(rag.x, rag.z, 0.52);
+          n.x = safe.x;
+          n.z = safe.z;
+          n.rig.root.position.x = safe.x;
+          n.rig.root.position.z = safe.z;
+        }
+        n.corpseAge += dt;
+        // Smooth fade out between 15s and 18s for clean Android FPS
+        if (n.corpseAge > 15) {
+          n.rig.setCorpseOpacity(Math.max(0, 1 - (n.corpseAge - 15) / 3));
+        }
+        if (n.corpseAge >= 18) {
+          if (!n.missionTag) {
             n.alive = true;
             n.hp = n.maxHp;
-            n.x = n.patrolTargetX;
-            n.z = n.patrolTargetZ;
+            n.corpseAge = 0;
+            n.x = n.spawnX;
+            n.z = n.spawnZ;
+            n.y = this.world.getGroundHeight(n.x, n.z);
+            n.knockVx = 0;
+            n.knockVz = 0;
+            n.velY = 0;
+            n.staggerTimer = 0;
+            n.tumbleTimer = 0;
+            n.lastImpactVx = 0;
+            n.lastImpactVy = 3.4;
+            n.lastImpactVz = 0;
+            n.lastImpactSpin = 0;
+            n.rig.resetRagdoll();
+            n.rig.root.position.set(n.x, n.y, n.z);
+            n.rig.root.visible = true;
+          } else {
+            n.rig.root.visible = false;
           }
         }
         continue;
@@ -2287,7 +2820,8 @@ export class RiverSyndicateEngine {
   }
 
   private stepVehicles(dt: number, isNight: boolean): void {
-    for (const v of this.vehicles) {
+    for (let vi = this.vehicles.length - 1; vi >= 0; vi--) {
+      const v = this.vehicles[vi];
       v.hornCooldown = Math.max(0, v.hornCooldown - dt);
       v.crashCooldown = Math.max(0, v.crashCooldown - dt);
 
@@ -2299,6 +2833,23 @@ export class RiverSyndicateEngine {
         v.rig.root.position.set(v.x, v.y, v.z);
         v.rig.root.rotation.y = v.yaw;
         v.rig.updateVisuals(dt, this.elapsed, 0, 0, 0, isNight, false);
+
+        // Cooling dark smoke wisps from charred burned wreck
+        v.smokeTimer -= dt;
+        if (v.smokeTimer <= 0 && Math.hypot(v.x - this.playerX, v.z - this.playerZ) < 110) {
+          v.smokeTimer = 0.24;
+          const hoodDist = VEHICLE_STATS[v.type].halfLength * 0.52;
+          const hx = v.x + Math.sin(v.yaw) * hoodDist + (Math.random() - 0.5) * 0.55;
+          const hz = v.z + Math.cos(v.yaw) * hoodDist + (Math.random() - 0.5) * 0.55;
+          this.spawnSmokeOrFlame(hx, v.y + 0.95, hz, Math.random() < 0.2 ? '#6b7280' : '#1f2937', 1.8);
+        }
+
+        // Despawn burned wreck cleanly after ~25 seconds to protect Android FPS
+        v.wreckTimer -= dt;
+        if (v.wreckTimer <= 0) {
+          this.scene.remove(v.rig.root);
+          this.vehicles.splice(vi, 1);
+        }
         continue;
       }
 
@@ -2459,9 +3010,80 @@ export class RiverSyndicateEngine {
 
       v.rig.root.position.set(v.x, v.y, v.z);
       v.rig.root.rotation.y = v.yaw;
-      v.rig.blobShadow.visible = this.settings.dynamicShadows === 'blob';
-      v.rig.updateVisuals(dt, this.elapsed, v.speed, v.steer, v.hp / v.maxHp, isNight, v.sirenActive);
+      v.rig.blobShadow.visible = this.settings.dynamicShadows !== 'off';
+      const hpRatio = Math.max(0, v.hp / v.maxHp);
+      v.rig.updateVisuals(dt, this.elapsed, v.speed, v.steer, hpRatio, isNight, v.sirenActive);
+
+      // Progressive Vehicle Damage:
+      // <60% HP: Light grey/white smoke | <35% HP: Thick dark black smoke | <15% HP: Flames, AI flee & 3s burn drain!
+      if (hpRatio < 0.6 && Math.hypot(v.x - this.playerX, v.z - this.playerZ) < 110) {
+        v.smokeTimer -= dt;
+        if (v.smokeTimer <= 0) {
+          v.smokeTimer = hpRatio < 0.15 ? 0.05 : hpRatio < 0.35 ? 0.085 : 0.15;
+          const hoodDist = VEHICLE_STATS[v.type].halfLength * (v.type === 'bike' ? 0.18 : 0.62);
+          const hx = v.x + Math.sin(v.yaw) * hoodDist + (Math.random() - 0.5) * 0.4;
+          const hz = v.z + Math.cos(v.yaw) * hoodDist + (Math.random() - 0.5) * 0.4;
+          const hy = v.y + (v.type === 'bike' ? 0.85 : 1.12);
+          if (hpRatio < 0.15) {
+            this.spawnSmokeOrFlame(hx, hy, hz, Math.random() < 0.65 ? '#f97316' : '#facc15', 3.6);
+            this.spawnSmokeOrFlame(hx, hy + 0.42, hz, '#111827', 3.0);
+          } else if (hpRatio < 0.35) {
+            this.spawnSmokeOrFlame(hx, hy, hz, '#1f2937', 2.8);
+          } else {
+            this.spawnSmokeOrFlame(hx, hy, hz, '#e2e8f0', 2.1);
+          }
+        }
+      }
+
+      if (hpRatio < 0.15 && hpRatio > 0) {
+        v.burning = true;
+        // AI driver jumps out and runs away on ignition!
+        if (!v.driverFled && !v.occupiedByPlayer && (v.isTraffic || v.isPolice)) {
+          v.driverFled = true;
+          v.speed = 0;
+          v.isTraffic = false;
+          const exitSide = Math.cos(v.yaw) * (VEHICLE_STATS[v.type].halfWidth + 1.25);
+          const exitZ = -Math.sin(v.yaw) * (VEHICLE_STATS[v.type].halfWidth + 1.25);
+          const fleeing = this.spawnNpc(v.isPolice ? 'police' : 'civilian', v.x + exitSide, v.z + exitZ, 0);
+          fleeing.panicTimer = 10.0;
+          fleeing.speed = 5.4;
+        }
+        // Crackle audio + warning beep
+        v.crackleTimer -= dt;
+        const playerDist = Math.hypot(v.x - this.playerX, v.z - this.playerZ);
+        if (v.crackleTimer <= 0 && playerDist < 42) {
+          v.crackleTimer = 0.28 + Math.random() * 0.22;
+          this.sound.playFireCrackle();
+        }
+        if (v.occupiedByPlayer || playerDist < 12) {
+          this.vehicleAlarmTimer -= dt;
+          if (this.vehicleAlarmTimer <= 0) {
+            this.vehicleAlarmTimer = 0.38;
+            this.sound.playWarningBeep();
+          }
+        }
+        // Rapidly drain remaining 15% HP over ~3 seconds -> EXPLOSION!
+        const drainPerSec = (v.maxHp * 0.15) / 3.0;
+        this.damageVehicle(v, drainPerSec * dt, false);
+      }
     }
+  }
+
+  private spawnSmokeOrFlame(x: number, y: number, z: number, color: string, rise: number): void {
+    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.78 });
+    const mesh = new THREE.Mesh(this.particleGeo, mat);
+    mesh.position.set(x, y, z);
+    mesh.scale.setScalar(0.55);
+    this.scene.add(mesh);
+    this.particles.push({
+      mesh,
+      vx: (Math.random() - 0.5) * 0.9,
+      vy: rise + Math.random() * 1.1,
+      vz: (Math.random() - 0.5) * 0.9,
+      life: 0.55 + Math.random() * 0.3,
+      maxLife: 0.85,
+      scaleRate: 2.1
+    });
   }
 
   // 2D Oriented Bounding Box (OBB) SAT test returning MTV from A -> B
@@ -2763,9 +3385,9 @@ export class RiverSyndicateEngine {
       }
     }
 
-    // 2. All NPCs (police, civilians, gangsters) vs all vehicles
+    // 2. All NPCs (alive AND fallen ragdolls!) vs all vehicles
     for (const n of this.npcs) {
-      if (!n.alive) continue;
+      if (!n.alive && !n.rig.isRagdollActive()) continue;
       for (const v of this.vehicles) {
         if (VEHICLE_STATS[v.type].isWater) continue;
         const hit = this.resolveVehicleHumanCircle(v, n.x, n.z, humanRadius);
@@ -2779,6 +3401,20 @@ export class RiverSyndicateEngine {
         if (!this.world.isWaterAt(safe.x, safe.z)) {
           n.x = safe.x;
           n.z = safe.z;
+          if (!n.alive) {
+            n.rig.root.position.x = safe.x;
+            n.rig.root.position.z = safe.z;
+          }
+        }
+
+        if (!n.alive) {
+          // Vehicles bumping fallen corpses make the ragdoll elastically wobble/slide!
+          if (hit.impactSpeed > 1.4 && n.hitCooldown <= 0) {
+            n.hitCooldown = 0.25;
+            const k = Math.min(16, 2.5 + hit.impactSpeed * 0.72);
+            n.rig.impulseRagdoll(hit.nx * k, 1.8 + hit.impactSpeed * 0.22, hit.nz * k, (Math.random() - 0.5) * 6.5);
+          }
+          continue;
         }
 
         if (hit.impactSpeed > 1.8 && n.hitCooldown <= 0) {
@@ -2798,10 +3434,23 @@ export class RiverSyndicateEngine {
           if (hit.impactSpeed >= 7.5) {
             n.tumbleTimer = Math.min(1.8, 0.9 + intensity * 0.8);
             n.velY = 3.6 + intensity * 3.0;
-            this.damageNpc(n, 16 + hit.impactSpeed * 3.4);
+            this.damageNpc(
+              n,
+              16 + hit.impactSpeed * 3.4,
+              hit.nx * knock * 0.9,
+              4.6 + intensity * 4.5,
+              hit.nz * knock * 0.9,
+              (Math.random() - 0.5) * 11
+            );
           } else {
             n.staggerTimer = 0.5;
-            this.damageNpc(n, Math.max(4, hit.impactSpeed * 1.4));
+            this.damageNpc(
+              n,
+              Math.max(4, hit.impactSpeed * 1.4),
+              hit.nx * knock * 0.7,
+              3.0,
+              hit.nz * knock * 0.7
+            );
           }
 
           if (v.occupiedByPlayer) {
@@ -2826,7 +3475,24 @@ export class RiverSyndicateEngine {
   }
 
   private stepWantedSystem(dt: number, nearestPoliceDist: number): void {
-    if (this.wantedHeat <= 0) return;
+    if (this.wantedHeat <= 0) {
+      this.bustedTimer = Math.max(0, this.bustedTimer - dt * 2.5);
+      return;
+    }
+
+    // Classic Gangstar BUSTED check: police corner player at low speed or stopped car while Wanted
+    const playerSpd = this.playerVehicle
+      ? Math.abs(this.playerVehicle.speed)
+      : Math.hypot(this.input.moveX, this.input.moveY) * 6.4;
+    if (!this.playerDead && this.wantedHeat >= 1 && nearestPoliceDist < (this.playerVehicle ? 6.2 : 4.2) && playerSpd < 4.5) {
+      this.bustedTimer += dt;
+      if (this.bustedTimer >= 1.8) {
+        this.triggerBusted();
+        return;
+      }
+    } else {
+      this.bustedTimer = Math.max(0, this.bustedTimer - dt * 1.4);
+    }
 
     if (nearestPoliceDist > 56) {
       this.wantedEvadeTimer -= dt;
@@ -2837,6 +3503,7 @@ export class RiverSyndicateEngine {
           persistSave(this.save);
         }
         this.wantedHeat = 0;
+        this.bustedTimer = 0;
         this.showToast('HEAT EVADED — CLEAR', 'cash');
       }
     } else {
@@ -3088,6 +3755,38 @@ export class RiverSyndicateEngine {
       }
       return true;
     });
+
+    this.fireballs = this.fireballs.filter((fb) => {
+      fb.life -= dt;
+      if (fb.life <= 0) {
+        this.scene.remove(fb.mesh);
+        fb.mesh.geometry.dispose();
+        (fb.mesh.material as THREE.Material).dispose();
+        return false;
+      }
+      const p = 1 - fb.life / fb.maxLife;
+      const sc = 0.8 + p * fb.maxScale;
+      fb.mesh.scale.set(sc, sc * 0.88, sc);
+      const fm = fb.mesh.material as THREE.MeshBasicMaterial;
+      fm.opacity = (1 - p) * 0.92;
+      fm.color.set(p < 0.3 ? '#fef08a' : p < 0.65 ? '#f97316' : '#374151');
+      return true;
+    });
+
+    this.shockwaves = this.shockwaves.filter((sw) => {
+      sw.life -= dt;
+      if (sw.life <= 0) {
+        this.scene.remove(sw.mesh);
+        sw.mesh.geometry.dispose();
+        (sw.mesh.material as THREE.Material).dispose();
+        return false;
+      }
+      const p = 1 - sw.life / sw.maxLife;
+      const sc = 1.0 + p * sw.maxScale;
+      sw.mesh.scale.set(sc, sc, 1);
+      (sw.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.8;
+      return true;
+    });
   }
 
   private updateCamera(dt: number): void {
@@ -3141,6 +3840,20 @@ export class RiverSyndicateEngine {
     const blips: MinimapBlip[] = [];
     if (garage) {
       blips.push({ x: garage.x, z: garage.z, kind: 'garage' });
+    }
+    blips.push({ x: this.gunShopPos.x, z: this.gunShopPos.z, kind: 'gunshop' });
+    blips.push({ x: this.hospitalSpawn.x, z: this.hospitalSpawn.z, kind: 'hospital' });
+    for (const it of this.lootSystem.getActiveItems()) {
+      if (!it.active) continue;
+      const color =
+        it.kind === 'cash'
+          ? '#4ade80'
+          : it.kind === 'weapon'
+          ? '#fbbf24'
+          : it.kind === 'medkit'
+          ? '#f87171'
+          : '#38bdf8';
+      blips.push({ x: it.x, z: it.z, kind: 'loot', color });
     }
     for (const v of this.vehicles) {
       if (v.destroyed || v.occupiedByPlayer) continue;
@@ -3219,6 +3932,27 @@ export class RiverSyndicateEngine {
       }
     }
 
+    const nearGunShop =
+      !this.playerDead &&
+      Math.hypot(this.playerX - this.gunShopPos.x, this.playerZ - this.gunShopPos.z) <
+        this.gunShopPos.radius;
+
+    // Project floating pickup popups (+৳ 250 / +AMMO / +HP / +ARMOR)
+    const floatingPopups: FloatingPopup[] = [];
+    for (const p of this.popups) {
+      this.projVec.set(p.x, p.y, p.z).project(this.camera);
+      if (this.projVec.z < 1) {
+        floatingPopups.push({
+          id: p.id,
+          text: p.text,
+          color: p.color,
+          x: (this.projVec.x + 1) * 0.5,
+          y: (1 - this.projVec.y) * 0.5,
+          alpha: Math.max(0, Math.min(1, 1 - p.age / p.maxAge))
+        });
+      }
+    }
+
     const weapon = WEAPON_LIST[this.currentWeaponIdx];
 
     this.onHudUpdate({
@@ -3240,6 +3974,8 @@ export class RiverSyndicateEngine {
       nearbyVehicleLabel: nearVeh ? VEHICLE_STATS[nearVeh.type].label : '',
       nearGarage,
       garageCost: garage?.cost ?? 1000,
+      nearGunShop,
+      bustedProgress: Math.max(0, Math.min(1, this.bustedTimer / 1.8)),
       nearbyLockedUnion: this.getNearbyLockedUnion(),
       unlockedUnionsCount: this.save.unlockedUnions.length,
       totalUnionsCount: this.map.unions.length,
@@ -3259,6 +3995,7 @@ export class RiverSyndicateEngine {
       mission: this.activeMission ? { ...this.activeMission } : null,
       edgePointer,
       lockOn,
+      floatingPopups,
       damageFlash: this.damageFlash,
       toastMessage: this.toastMessage,
       toastType: this.toastType,

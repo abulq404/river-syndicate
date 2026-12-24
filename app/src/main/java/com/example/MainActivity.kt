@@ -250,6 +250,7 @@ class MainActivity : ComponentActivity() {
         "js", "mjs" -> "application/javascript"
         "css" -> "text/css"
         "png" -> "image/png"
+        "ico" -> "image/x-icon"
         "jpg", "jpeg" -> "image/jpeg"
         "svg" -> "image/svg+xml"
         "json" -> "application/json"

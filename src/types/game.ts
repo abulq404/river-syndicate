@@ -239,9 +239,49 @@ export interface ScreenEdgePointer {
 export interface MinimapBlip {
   x: number;
   z: number;
-  kind: 'police' | 'rival' | 'vehicle' | 'mission' | 'garage' | 'landmark' | 'boat';
+  kind:
+    | 'police'
+    | 'rival'
+    | 'vehicle'
+    | 'mission'
+    | 'garage'
+    | 'landmark'
+    | 'boat'
+    | 'gunshop'
+    | 'hospital'
+    | 'loot';
+  color?: string;
   flashing?: boolean;
 }
+
+export interface FloatingPopup {
+  id: number;
+  text: string;
+  color: string;
+  x: number; // 0..1 viewport
+  y: number; // 0..1 viewport
+  alpha: number; // 0..1
+}
+
+export interface GunShopItemDef {
+  id: string;
+  name: string;
+  detail: string;
+  price: number;
+  weaponId?: WeaponId;
+  ammoAmount?: number;
+  armorAmount?: number;
+  healAmount?: number;
+}
+
+export const GUN_SHOP_ITEMS: GunShopItemDef[] = [
+  { id: 'smg_pack', name: 'SMG + 90 AMMO', detail: 'Rapid street SMG', price: 1800, weaponId: 'smg', ammoAmount: 90 },
+  { id: 'shotgun_pack', name: 'SHOTGUN + 24 SHELLS', detail: 'Close-range power', price: 2400, weaponId: 'shotgun', ammoAmount: 24 },
+  { id: 'ar_pack', name: 'ASSAULT RIFLE + 90', detail: 'Heavy rifle pack', price: 3600, weaponId: 'ar', ammoAmount: 90 },
+  { id: 'grenade_pack', name: 'GRENADES x4', detail: 'Explosive blast', price: 1500, weaponId: 'grenade', ammoAmount: 4 },
+  { id: 'armor_vest', name: 'ARMOR VEST', detail: 'Restore full armor', price: 900, armorAmount: 100 },
+  { id: 'medkit_full', name: 'MEDKIT', detail: 'Restore full health', price: 600, healAmount: 100 }
+];
 
 export interface LockOnScreenTarget {
   x: number; // 0..1 viewport
@@ -276,6 +316,8 @@ export interface HudSnapshot {
   nearbyVehicleLabel: string;
   nearGarage: boolean;
   garageCost: number;
+  nearGunShop: boolean;
+  bustedProgress: number; // 0..1
   nearbyLockedUnion: NearbyLockedUnion | null;
   unlockedUnionsCount: number;
   totalUnionsCount: number;
@@ -295,11 +337,12 @@ export interface HudSnapshot {
   mission: ActiveMissionState | null;
   edgePointer: ScreenEdgePointer | null;
   lockOn: LockOnScreenTarget | null;
+  floatingPopups: FloatingPopup[];
   damageFlash: number; // 0..1
   toastMessage: string | null;
   toastType: 'info' | 'warn' | 'cash' | 'mission';
   statusBanner: {
-    kind: 'wasted' | 'mission_complete' | 'mission_failed';
+    kind: 'wasted' | 'busted' | 'mission_complete' | 'mission_failed';
     title: string;
     subtitle: string;
     missionId?: number;
